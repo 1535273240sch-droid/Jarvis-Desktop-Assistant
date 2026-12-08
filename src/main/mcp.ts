@@ -1,10 +1,13 @@
 import { EventEmitter } from "node:events";
 import * as path from "node:path";
+import * as fs from "node:fs";
+import { app } from "electron";
 import { spawn, spawnSync, ChildProcess } from "node:child_process";
 import { logger } from "./logger";
 import { configManager } from "./config";
 import { safetyManager } from "./safety";
-import { isStopped, onStop } from "./emergency-stop";
+import { getTriggerCount, isStopped, onStop } from "./emergency-stop";
+import { userDataDir } from "./user-path";
 import { sanitizeToolOutput } from "./prompt-guard";
 import type { SecurityConfirmRequest } from "../common/types";
 
@@ -63,6 +66,7 @@ export class McpClient extends EventEmitter {
   private stdoutBuffer = "";
   private tools: McpTool[] = [];
   private initialized = false;
+  private starting?: ReturnType<McpClient["startServer"]>;
   // [supervisor patch] 崩溃自动重启的退避状态
   private restartAttempts = 0;
   private restartTimer: NodeJS.Timeout | null = null;
@@ -109,35 +113,29 @@ export class McpClient extends EventEmitter {
 
   /** 定位内置的 desktop-commander 包入口 */
   private resolveServerEntry(): string | null {
-    const fs = require("node:fs") as typeof import("node:fs");
     const candidates: string[] = [];
 
     // 1) 通过 node 解析（打包后位于 app.asar 内）
     try {
       candidates.push(
-        require.resolve("@wonderwhy-er/desktop-commander/dist/index.js", { paths: [process.cwd()] })
+        require.resolve("@wonderwhy-er/desktop-commander/dist/index.js", { paths: [__dirname] })
       );
     } catch {
       /* 未安装则忽略 */
     }
-    try {
-      candidates.push(require.resolve("@wonderwhy-er/desktop-commander/dist/index.js", { paths: [__dirname] }));
-    } catch {
-      /* ignore */
-    }
 
-    // 2) 显式路径候选（打包后 asarUnpack 会把 node_modules 解包到 app.asar.unpacked）
+    // 2) 显式候选路径。ASAR 内的入口由 Electron Node 模式加载。
     const resRoot = process.resourcesPath || "";
     candidates.push(
       path.join(resRoot, "app.asar.unpacked", "node_modules", "@wonderwhy-er", "desktop-commander", "dist", "index.js"),
-      path.join(process.cwd(), "node_modules", "@wonderwhy-er", "desktop-commander", "dist", "index.js")
+      path.join(app?.getAppPath?.() || path.join(__dirname, "..", ".."), "node_modules", "@wonderwhy-er", "desktop-commander", "dist", "index.js")
     );
 
     for (const raw of candidates) {
       if (!raw) continue;
-      // 关键：asar 内的路径无法作为子进程启动，必须指向解包后的真实文件
+      // Node 模式读取归档内脚本和依赖，子进程 cwd 始终使用真实目录。
       const real = raw.replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`).replace(/app\.asar([\\/])/, "app.asar.unpacked$1");
-      for (const cand of [real, raw]) {
+      for (const cand of [raw, real]) {
         try {
           if (fs.existsSync(cand)) return cand;
         } catch {
@@ -149,6 +147,21 @@ export class McpClient extends EventEmitter {
   }
 
   async start(): Promise<{ ok: boolean; reason?: string }> {
+    if (isStopped()) return { ok: false, reason: "全局急停生效中" };
+    if (this.isReady()) return { ok: true };
+    if (this.starting) return this.starting;
+    this.starting = this.startServer().finally(() => { this.starting = undefined; });
+    return this.starting;
+  }
+
+  async reconfigure(): Promise<void> {
+    const wasActive = Boolean(this.proc || this.starting);
+    this.stop();
+    await this.starting;
+    if (wasActive && safetyManager.validateMcpPreconditions().ok && !isStopped()) await this.start();
+  }
+
+  private async startServer(): Promise<{ ok: boolean; reason?: string }> {
     const pre = safetyManager.validateMcpPreconditions();
     if (!pre.ok) {
       logger.warn(`[MCP] 未启动：${pre.reason}`);
@@ -165,11 +178,16 @@ export class McpClient extends EventEmitter {
     }
 
     try {
+      const profile = path.join(userDataDir(), "mcp-profile");
+      fs.mkdirSync(profile, { recursive: true });
+      const { STEPFUN_API_KEY, GH_TOKEN, GITHUB_TOKEN, NODE_OPTIONS, ...env } = process.env;
       this.proc = spawn(process.execPath, [entry], {
-        cwd: path.dirname(entry),
+        cwd: userDataDir(),
         stdio: ["pipe", "pipe", "pipe"],
         env: {
-          ...process.env,
+          ...env,
+          USERPROFILE: profile,
+          HOME: profile,
           // 让子进程知道这是被 Electron 启动（避免误用 electron 的 node）
           ELECTRON_RUN_AS_NODE: "1",
           // 阻断 puppeteer 运行时下载 Chrome。
@@ -194,16 +212,19 @@ export class McpClient extends EventEmitter {
       return { ok: false, reason };
     }
 
-    this.proc.stdout?.on("data", (chunk: Buffer) => this.onStdout(chunk));
+    const proc = this.proc;
+    this.stdoutBuffer = "";
+    proc.stdout?.on("data", (chunk: Buffer) => { if (this.proc === proc) this.onStdout(chunk); });
     this.proc.stderr?.on("data", (chunk: Buffer) => {
       const s = chunk.toString().trim();
       if (!s) return;
       // Chrome 下载进度这类逐行刷屏的 stderr 直接丢弃（即便上面的环境变量没生效，
       // 也不至于把日志冲爆）。真正有价值的报错仍然照常记录。
       if (/Downloading Chrome|chrome-headless-shell|^\[?\d+%\]?$/i.test(s)) return;
-      logger.warn(`[MCP stderr] ${s.slice(0, 400)}`);
+      logger.warn("[MCP] 子进程报告诊断信息");
     });
-    this.proc.on("exit", (code, signal) => {
+    proc.on("exit", (code, signal) => {
+      if (this.proc !== proc) return;
       logger.warn(`[MCP] 子进程退出 code=${code} signal=${signal}`);
       const wasFailClosed = this.failClosed;
       this.failClosed = false;
@@ -224,9 +245,12 @@ export class McpClient extends EventEmitter {
       if (!configManager.get().mcpEnabled) return;
       this.scheduleMcpRestart(this.restartAttempts + 1);
     });
-    this.proc.on("error", (err) => {
-      logger.error("[MCP] 子进程错误:", err.message);
+    proc.on("error", (err) => {
+      if (this.proc !== proc) return;
+      logger.error("[MCP] 子进程错误:", (err as NodeJS.ErrnoException).code ?? err.name);
+      this.stop();
     });
+    proc.stdin?.on("error", () => { if (this.proc === proc) this.stop(); });
 
     // MCP 握手
     try {
@@ -237,7 +261,7 @@ export class McpClient extends EventEmitter {
       });
       if (init.error) throw new Error(init.error.message);
       this.notify("notifications/initialized", {});
-      this.initialized = true;
+      if (this.proc !== proc) return { ok: false, reason: "MCP 启动已取消" };
       // [supervisor patch] 稳定运行后清零退避计数
       this.restartAttempts = 0;
       logger.info("[MCP] 初始化完成");
@@ -258,6 +282,7 @@ export class McpClient extends EventEmitter {
     // 把 read_file/write_file/move_file 等工具暴露给模型。因此终止子进程、清空工具、
     // 把本次启动标记为失败返回。
     const applied = await this.applyAllowedDirectories();
+    if (this.proc !== proc) return { ok: false, reason: "MCP 启动已取消" };
     if (!applied.ok) {
       const reason = `目录白名单下发失败，内置 MCP 已失败关闭：${applied.reason}`;
       logger.error(`[MCP] ${reason}`);
@@ -274,14 +299,19 @@ export class McpClient extends EventEmitter {
     // 工具发现
     try {
       const list = await this.rpc("tools/list", {});
+      if (this.proc !== proc) return { ok: false, reason: "MCP 启动已取消" };
+      if (list.error) throw new Error(list.error.message);
       const all: McpTool[] = list.result?.tools || [];
       this.tools = all.filter((t) => EXPOSED_TOOLS.has(t.name));
+      this.initialized = true;
       logger.info(
         `[MCP] 工具发现：共 ${all.length} 个，其中暴露给模型 ${this.tools.length} 个（${this.tools.map((t) => t.name).join(", ")}）`
       );
       this.emit("tools", this.tools);
     } catch (e) {
       logger.error("[MCP] 工具发现失败:", e);
+      this.stop();
+      return { ok: false, reason: "MCP 工具发现失败" };
     }
 
     return { ok: true };
@@ -296,7 +326,7 @@ export class McpClient extends EventEmitter {
    */
   private async applyAllowedDirectories(): Promise<{ ok: boolean; reason?: string }> {
     const dirs = configManager.get().allowedDirectories || [];
-    if (!dirs.length) return { ok: true };
+    if (!dirs.length) return { ok: false, reason: "目录白名单为空" };
     try {
       const res = await this.rpc("tools/call", {
         name: "set_config_value",
@@ -319,6 +349,12 @@ export class McpClient extends EventEmitter {
   }
 
   stop(): void {
+    if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.restartTimer = null;
+    this.cancelAllInFlight("MCP 已停止");
+    const hadTools = this.tools.length > 0;
+    this.tools = [];
+    this.initialized = false;
     if (this.proc) {
       try {
         if (process.platform === "win32" && this.proc.pid) {
@@ -334,7 +370,7 @@ export class McpClient extends EventEmitter {
       }
       this.proc = null;
     }
-    this.initialized = false;
+    if (hadTools) this.emit("tools", this.tools);
   }
 
   /* ---------------- JSON-RPC ---------------- */
@@ -454,6 +490,8 @@ export class McpClient extends EventEmitter {
     args: Record<string, unknown>
   ): Promise<{ ok: boolean; output: string; rejected?: boolean }> {
     const started = Date.now();
+    const proc = this.proc;
+    const stopCount = getTriggerCount();
     args = this.normalizeWindowsArgs(toolName, args);
 
     // 0) 急停：阻断一切新的桌面/命令动作（A4）
@@ -462,8 +500,12 @@ export class McpClient extends EventEmitter {
       return { ok: false, output: "全局急停生效中，已拒绝执行该工具。请先在面板解除急停。", rejected: true };
     }
 
-    if (!this.isReady()) {
+    if (!this.isReady() || !safetyManager.validateMcpPreconditions().ok) {
       return { ok: false, output: "MCP 未就绪，无法执行工具。" };
+    }
+
+    if (!this.tools.some((tool) => tool.name === toolName)) {
+      return { ok: false, output: "此工具未开放。", rejected: true };
     }
 
     // 1. ActionPolicy 语义分类：external_send / account_or_payment / unknown
@@ -496,7 +538,7 @@ export class McpClient extends EventEmitter {
           safetyManager.audit("auto_approved", {
             toolName,
             label: risk.label,
-            argsPreview: JSON.stringify(args).slice(0, 300),
+            argumentCount: Object.keys(args).length,
           });
           logger.info(`[MCP] 全自动模式放行：${toolName} (${risk.label})`);
         } else {
@@ -524,7 +566,10 @@ export class McpClient extends EventEmitter {
       }
     }
 
-    // 2. 执行
+    // 审批等待期间，急停或目录更新都会作废这次调用。
+    if (isStopped() || stopCount !== getTriggerCount() || this.proc !== proc || !this.isReady()) {
+      return { ok: false, output: "调用已中止，请重新发起。", rejected: true };
+    }
     try {
       const res = await this.rpc("tools/call", { name: toolName, arguments: args }, 90_000);
       const dur = Date.now() - started;

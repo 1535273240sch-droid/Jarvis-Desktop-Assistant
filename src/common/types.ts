@@ -168,6 +168,7 @@ export interface WechatDraftPayload {
 }
 
 export interface DesktopTask {
+  agentSubmission?: "not_started" | "pending" | "submitted";
   taskId: string;
   kind: TaskKind;
   /** 用户原始目标 */

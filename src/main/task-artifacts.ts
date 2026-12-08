@@ -100,9 +100,10 @@ export const taskArtifacts = {
       .filter(Boolean)
       .join("\n");
     try {
-      fs.writeFileSync(path.join(dir, file), header + content, "utf-8");
+      fs.writeFileSync(path.join(dir, file), header + "\n\n" + content, "utf-8");
     } catch (e) {
-      logger.warn("[Artifacts] 产物写入失败:", e);
+      logger.warn("[Artifacts] 产物写入失败");
+      throw e;
     }
     return file;
   },
@@ -110,6 +111,18 @@ export const taskArtifacts = {
   /** 保存 JSON 产物 */
   saveJson(taskId: string, fileName: string, title: string, data: unknown): string {
     return this.saveText(taskId, fileName, title, JSON.stringify(data, null, 2));
+  },
+
+  readJson<T>(taskId: string, fileName: string): T | null {
+    const file = path.join(artifactsRoot(), taskId.replace(/[^A-Za-z0-9_-]/g, "_"), safeName(fileName));
+    try {
+      const text = fs.readFileSync(file, "utf8");
+      // 兼容旧版附在字符计数行末尾的 JSON。
+      const body = text.replace(/^[\s\S]*?^# 字符数: \d+/m, "").trimStart();
+      return JSON.parse(body) as T;
+    } catch {
+      return null;
+    }
   },
 
   list(taskId: string): ArtifactInfo[] {

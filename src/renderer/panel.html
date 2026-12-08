@@ -485,7 +485,8 @@
       <button id="btnStart" class="primary">启动语音会话</button>
       <button id="btnStop">停止</button>
       <button id="btnInterrupt" class="danger">打断</button>
-      <button id="btnScreen" title="截取当前窗口并让 AI 分析">看屏幕</button>
+      <button id="btnScreen" title="截取当前窗口并让 AI 分析">看窗口</button>
+      <button id="btnFullScreen" title="分析整个主显示器">看整屏</button>
     </div>
     <div class="row">
       <textarea id="input" rows="1" placeholder="输入消息，回车发送（Shift+回车换行）"></textarea>
@@ -500,6 +501,7 @@
           <div class="row">
             <input id="apiKey" type="password" placeholder="在这里粘贴你的 API Key" autocomplete="off" />
             <button id="btnSaveKey">保存</button>
+            <button id="btnClearKey">清除</button>
           </div>
           <div class="hint" id="keyHint">读取中...</div>
         </div>
@@ -1071,6 +1073,10 @@ api.onMessage(onMessage);
 /* ---------------- 音频：采集（上行） ---------------- */
 
 let captureCtx = null, mediaStream = null, sourceNode = null, processor = null, analyser = null;
+let captureGeneration = 0;
+api.onAudioState((state) => {
+  if (state.capture === false || state.capturing === false) stopCapture();
+});
 let freqData = null;
 let sampleAccum = [];
 let bandsTimer = null;
@@ -1116,12 +1122,19 @@ function resample(input, inRate, outRate) {
 
 async function startCapture() {
   if (captureCtx) return;
-  mediaStream = await navigator.mediaDevices.getUserMedia({
+  const generation = ++captureGeneration;
+  const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     video: false,
   });
+  if (generation !== captureGeneration) {
+    stream.getTracks().forEach((track) => track.stop());
+    return;
+  }
+  mediaStream = stream;
   captureCtx = new (window.AudioContext || window.webkitAudioContext)();
   if (captureCtx.state === 'suspended') await captureCtx.resume();
+  if (generation !== captureGeneration) return;
 
   sourceNode = captureCtx.createMediaStreamSource(mediaStream);
 
@@ -1157,6 +1170,7 @@ async function startCapture() {
 }
 
 function stopCapture() {
+  captureGeneration++;
   if (bandsTimer) { clearInterval(bandsTimer); bandsTimer = null; }
   try { if (processor) processor.disconnect(); } catch (e) {}
   try { if (sourceNode) sourceNode.disconnect(); } catch (e) {}
@@ -1437,16 +1451,18 @@ async function refreshEstop() {
 refreshEstop();
 setInterval(refreshEstop, 3000);
 
-$('btnScreen').onclick = async () => {
+async function analyzeScreen(target) {
   toast('正在截取屏幕并分析...');
-  const r = await api.visionCapture({ prompt: '请描述这个窗口的内容；如果有报错或异常，请解释原因并给出建议。', target: 'active_window' });
+  const r = await api.visionCapture({ prompt: '请描述这个窗口的内容；如果有报错或异常，请解释原因并给出建议。', target });
   if (r && r.success) {
     if (r.previewDataUrl) onMessage({ screenshot: r.previewDataUrl });
     addMsg('assistant', r.analysisText);
   } else {
     addMsg('system', '屏幕理解失败：' + ((r && r.errorMessage) || '未知错误'));
   }
-};
+}
+$('btnScreen').onclick = () => analyzeScreen('active_window');
+$('btnFullScreen').onclick = () => analyzeScreen('entire_screen');
 
 function sendText() {
   const el = $('input');
@@ -1647,9 +1663,16 @@ $('btnSaveVoice').onclick = async () => {
 $('btnSaveKey').onclick = async () => {
   const v = $('apiKey').value.trim();
   if (!v) { toast('请先粘贴 API Key'); return; }
-  await api.setConfig({ apiKey: v });
+  const result = await api.setConfig({ apiKey: v });
+  if (!result.ok) { toast(result.reason || '保存失败'); return; }
   $('apiKey').value = '';
   toast('API Key 已保存');
+  loadConfig();
+};
+
+$('btnClearKey').onclick = async () => {
+  const result = await api.setConfig({ apiKey: '' });
+  toast(result.ok ? '已清除本机保存的 API Key' : (result.reason || '清除失败'));
   loadConfig();
 };
 
@@ -1774,8 +1797,10 @@ $('btnSaveToolWatchdog').onclick = async () => {
 
 $('btnSaveDirs').onclick = async () => {
   const dirs = $('allowedDirs').value.split('\n').map((s) => s.trim()).filter(Boolean);
-  await api.setConfig({ allowedDirectories: dirs });
-  toast(dirs.length ? '白名单已保存' : '白名单为空，工具执行已禁用');
+  const saved = await api.setConfig({ allowedDirectories: dirs });
+  if (!saved.ok) { toast(saved.reason || '保存失败'); return; }
+  const current = await api.getConfig();
+  toast(current.allowedDirectories.length ? '白名单已保存' : '白名单为空，内置 MCP 已停用');
   loadConfig();
 };
 
@@ -2113,7 +2138,7 @@ let taskCache = [];
 
 function taskActionButton(t) {
   const b = [];
-  if (t.status === 'waiting_user' || t.status === 'queued') b.push(['resume', '继续']);
+  if (t.status === 'waiting_user' && !t.confirm) b.push(['resume', '继续']);
   if (t.status === 'running' || t.status === 'queued') b.push(['pause', '暂停']);
   if (!['succeeded', 'failed', 'cancelled'].includes(t.status)) b.push(['cancel', '取消']);
   if (t.status === 'failed' || t.status === 'cancelled') b.push(['retry', '重试']);

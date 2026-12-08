@@ -355,11 +355,18 @@ export function registerIpcHandlers(deps: Deps): { scheduleOrbRecovery: (reason:
 
   ipcMain.handle(IPC.CONFIG_SET, async (_e, patch: Partial<JarvisConfig>) => {
     const safe: Partial<JarvisConfig> = { ...patch };
-    // 空字符串表示「不修改 Key」，避免误清除
-    if (safe.apiKey !== undefined && !String(safe.apiKey).trim()) delete safe.apiKey;
+    if (safe.apiKey !== undefined && typeof safe.apiKey !== "string") return { ok: false, reason: "API Key 格式无效" };
 
     const prevOrbTheme = configManager.get().orbTheme || "siri";
-    configManager.set(safe);
+    try {
+      configManager.set(safe);
+    } catch (error) {
+      return { ok: false, reason: (error as Error).message };
+    }
+    if (safe.allowedDirectories !== undefined || safe.mcpEnabled !== undefined) {
+      await mcpClient.reconfigure();
+      orchestrator.pushToolsNow();
+    }
     safetyManager.audit("config_change", {
       keys: Object.keys(safe),
       // 绝不把 Key 写进审计
@@ -440,7 +447,7 @@ export function registerIpcHandlers(deps: Deps): { scheduleOrbRecovery: (reason:
   });
 
   // action: pause | resume | cancel | retry | confirm
-  ipcMain.handle(IPC.TASK_ACTION, async (_e, payload: { taskId: string; action: string; requestId?: string; approve?: boolean }) => {
+  ipcMain.handle(IPC.TASK_ACTION, async (event, payload: { taskId: string; action: string; requestId?: string; approve?: boolean }) => {
     const { taskId, action } = payload || ({} as any);
     if (!taskId || !action) return { ok: false, reason: "缺少 taskId/action" };
     safetyManager.audit("task_action", { taskId, action });
@@ -454,6 +461,10 @@ export function registerIpcHandlers(deps: Deps): { scheduleOrbRecovery: (reason:
       case "retry":
         return taskRunner.retry(taskId);
       case "confirm":
+        const panel = deps.getPanelWindow();
+        if (!panel || event.sender !== panel.webContents || event.senderFrame !== panel.webContents.mainFrame) {
+          return { ok: false, reason: "请在任务面板确认" };
+        }
         if (!payload.requestId) return { ok: false, reason: "缺少 requestId" };
         return taskRunner.respondConfirm(taskId, payload.requestId, payload.approve === true);
       default:
@@ -511,13 +522,13 @@ export function registerIpcHandlers(deps: Deps): { scheduleOrbRecovery: (reason:
     const t = String(text || "").trim();
     if (!t) return { ok: false, reason: "内容为空" };
     const added = memoryStore.addFact(t);
-    safetyManager.audit("memory_write", { fact: t, via: "panel" });
+    safetyManager.audit("memory_write", { length: t.length, via: "panel" });
     return { ok: true, added };
   });
 
   ipcMain.handle(IPC.MEMORY_REMOVE, async (_e, text: string) => {
     const removed = memoryStore.removeFact(String(text || ""));
-    safetyManager.audit("memory_remove", { fact: String(text || "").slice(0, 200), removed });
+    safetyManager.audit("memory_remove", { removed });
     return { ok: true, removed };
   });
 

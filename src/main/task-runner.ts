@@ -58,7 +58,6 @@ class TaskRunner extends EventEmitter {
   private cancelled = new Set<string>();
   private paused = new Set<string>();
   private confirmWaiters = new Map<string, ConfirmWaiter>();
-  private executedActions = new Set<string>(); // 幂等键（会话内）
   private dedupe = new Set<string>();
   private panelGetter: (() => BrowserWindow | null) | null = null;
   private pumping = false;
@@ -114,6 +113,7 @@ class TaskRunner extends EventEmitter {
       taskId,
       kind,
       goal,
+      agentSubmission: kind === "coding_agent" ? "not_started" : undefined,
       targetApp,
       steps: this.buildSteps(kind, input.params),
       status: "queued",
@@ -149,7 +149,7 @@ class TaskRunner extends EventEmitter {
     if (task.status === "queued") this.queue.push(taskId);
     this.persist();
     this.emitEvent(task, "created", "任务已创建");
-    safetyManager.audit("task_created", { taskId, kind, goal: goal.slice(0, 120), targetApp });
+    safetyManager.audit("task_created", { taskId, kind });
     this.pump();
     return task;
   }
@@ -196,6 +196,7 @@ class TaskRunner extends EventEmitter {
   resume(taskId: string): { ok: boolean; reason?: string } {
     const t = this.tasks.get(taskId);
     if (!t) return { ok: false, reason: "任务不存在" };
+    if (t.confirm || this.confirmWaiters.has(taskId)) return { ok: false, reason: "请先答复当前确认项" };
     if (t.status !== "waiting_user") return { ok: false, reason: `任务当前状态为 ${t.status}，无法继续` };
     this.paused.delete(taskId);
     t.status = "queued";
@@ -254,10 +255,7 @@ class TaskRunner extends EventEmitter {
     for (const id of [...this.queue]) this.cancel(id, reason);
     for (const t of this.tasks.values()) {
       if (t.status === "running") this.cancel(t.taskId, reason);
-      else if (t.status === "waiting_user" && t.confirm) {
-        t.confirm = null;
-        this.resolveConfirmWaiter(t.taskId, { approved: false, note: reason });
-      }
+      else if (t.status === "waiting_user") this.cancel(t.taskId, reason);
     }
   }
 
@@ -289,29 +287,16 @@ class TaskRunner extends EventEmitter {
   respondConfirm(taskId: string, requestId: string, approved: boolean, note?: string): { ok: boolean; reason?: string } {
     const t = this.tasks.get(taskId);
     if (!t || !t.confirm || t.confirm.requestId !== requestId) return { ok: false, reason: "确认请求不存在或已过期" };
+    if (!this.confirmWaiters.has(taskId) || isStopped()) return { ok: false, reason: "确认请求已失效" };
+    if (!approved) return this.cancel(taskId, "用户拒绝确认");
     t.confirm = null;
+    t.status = "running";
     t.updatedAt = Date.now();
-    safetyManager.audit("task_confirm_responded", { taskId, requestId, approved });
-    this.resolveConfirmWaiter(taskId, { approved, note });
-    if (!approved) {
-      if (t.kind === "wechat_draft") {
-        t.status = "cancelled";
-        t.error = "用户取消草稿（未发送）";
-      } else {
-        t.status = "waiting_user";
-        t.progressNote = "用户未批准，任务暂停。可在面板继续或取消。";
-      }
-      this.persist();
-      this.emitEvent(t, "status", approved ? "已确认" : "已拒绝");
-      return { ok: true };
-    }
-    // 批准：回到队列从断点继续
-    t.status = "queued";
-    t.progressNote = "已确认，从断点恢复";
+    t.progressNote = "已确认，继续当前步骤";
     this.persist();
+    this.resolveConfirmWaiter(taskId, { approved, note });
+    safetyManager.audit("task_confirm_responded", { taskId, requestId, approved });
     this.emitEvent(t, "status", "已确认");
-    this.queue.push(taskId);
-    this.pump();
     return { ok: true };
   }
 
@@ -360,8 +345,8 @@ class TaskRunner extends EventEmitter {
 
   /* ---------------- 步骤执行框架 ---------------- */
 
-  private persist(): void {
-    taskStore.saveAll(this.list());
+  private persist(requireWrite = false): void {
+    taskStore.saveAll(this.list(), requireWrite);
   }
 
   private emitEvent(task: DesktopTask, change: TaskEvent["change"], message?: string): void {
@@ -406,8 +391,9 @@ class TaskRunner extends EventEmitter {
     task.currentStepIndex = index;
     task.status = "running";
     task.updatedAt = Date.now();
+    this.persist();
     this.emitEvent(task, "step", `开始：${step.title}`);
-    safetyManager.audit("task_step_started", { taskId: task.taskId, stepId: step.stepId, title: step.title });
+    safetyManager.audit("task_step_started", { taskId: task.taskId, stepId: step.stepId, actionIndex: index });
 
     try {
       const r = await fn(step);
@@ -416,6 +402,7 @@ class TaskRunner extends EventEmitter {
       if (r.ok) {
         step.status = "done";
         step.finishedAt = Date.now();
+        this.persist();
         this.emitEvent(task, "step", `完成：${step.title}`);
         return true;
       }
@@ -425,7 +412,7 @@ class TaskRunner extends EventEmitter {
       task.status = "failed";
       task.error = `${step.title}：${step.error}`;
       this.emitEvent(task, "status", task.error);
-      safetyManager.audit("task_step_failed", { taskId: task.taskId, stepId: step.stepId, error: step.error.slice(0, 200) });
+      safetyManager.audit("task_step_failed", { taskId: task.taskId, stepId: step.stepId, actionIndex: index });
       throw new TaskCancelled(task.error); // 视为任务终态（失败）
     } catch (e) {
       if (e instanceof TaskCancelled || e instanceof TaskPaused) throw e;
@@ -445,10 +432,11 @@ class TaskRunner extends EventEmitter {
     task.status = "waiting_user";
     task.updatedAt = Date.now();
     this.persist();
-    this.emitEvent(task, "confirm", confirm.title);
-    const r = await new Promise<{ approved: boolean; note?: string }>((resolve) => {
+    const answer = new Promise<{ approved: boolean; note?: string }>((resolve) => {
       this.confirmWaiters.set(task.taskId, { resolve });
     });
+    this.emitEvent(task, "confirm", confirm.title);
+    const r = await answer;
     this.confirmWaiters.delete(task.taskId);
     task.confirm = null;
     this.checkControl(task);
@@ -461,13 +449,6 @@ class TaskRunner extends EventEmitter {
       this.confirmWaiters.delete(taskId);
       w.resolve(result);
     }
-  }
-
-  /** 幂等守卫：同一会话内相同副作用动作只执行一次 */
-  private idempotencyGuard(key: string): boolean {
-    if (this.executedActions.has(key)) return false;
-    this.executedActions.add(key);
-    return true;
   }
 
   /* ---------------- 任务主循环 ---------------- */
@@ -564,18 +545,12 @@ class TaskRunner extends EventEmitter {
     await this.runStep(task, 2, `读取前 ${wantCount} 个页面并记录来源`, async () => {
       // 断点恢复：从产物重建链接清单
       if (!links.length) {
-        const pg = taskArtifacts.readPage(task.taskId, "search-results.json", 1, 50_000);
-        if (pg) {
-          try {
-            links = JSON.parse(pg.content.split("\n").filter((l) => !l.startsWith("# ")).join("\n"));
-          } catch {
-            /* ignore */
-          }
-        }
+        links = taskArtifacts.readJson<Array<{ url: string; title: string }>>(task.taskId, "search-results.json") ?? [];
       }
       let readOk = 0;
       const errors: string[] = [];
       for (const link of links) {
+        this.checkControl(task);
         if (readOk >= wantCount) break;
         try {
           const { text, finalUrl, title } = await this.fetchPage(link.url);
@@ -600,7 +575,7 @@ class TaskRunner extends EventEmitter {
         for (const info of infos) {
           const pg = taskArtifacts.readPage(task.taskId, info.file, 1, 50_000);
           if (!pg) continue;
-          const body = pg.content.split("\n").filter((l) => !l.startsWith("# ")).join("\n").trim();
+          const body = pg.content.replace(/^[\s\S]*?^# 字符数: \d+/m, "").trimStart();
           pages.push({ url: info.source || "", title: info.title, excerpt: body.slice(0, 1200), text: body.slice(0, 4000) });
         }
       }
@@ -645,6 +620,7 @@ class TaskRunner extends EventEmitter {
 
     // 断点恢复：从暂停/重启恢复时，尽量把目标窗口句柄找回来
     let win: WindowInfo | null = null;
+    this.checkControl(task);
     if (task.currentStepIndex > 0 && profileConfigured(profile)) {
       win = await desktopDriver.findWindow(profile);
       if (win) await desktopDriver.focusWindow(win).catch(() => false);
@@ -689,19 +665,32 @@ class TaskRunner extends EventEmitter {
     // 步骤 2：输入指令并提交（幂等：重试恢复时不会重复提交）
     const taskText = `请分析这个仓库：${repoUrl || task.goal}\n要求：${instruction}\n（只做分析与规划，不要修改代码，不要提交仓库。）`;
     await this.runStep(task, 1, "输入任务指令并提交", async (step) => {
-      if (!this.idempotencyGuard(`submit:${task.taskId}`)) {
-        step.observation = "该提交动作此前已执行过（幂等守卫），跳过重复提交";
-        return { ok: true, observation: step.observation };
+      if (task.agentSubmission === "submitted") return { ok: true, observation: "使用已保存的提交回执" };
+      if (task.agentSubmission === "pending") {
+        await this.waitForUser(task, {
+          requestId: `tk_${Date.now().toString(36)}`, kind: "takeover",
+          title: "核对上次提交结果",
+          detail: "请在目标 Agent 中核实是否已收到指令。已收到可确认继续观察；若未收到，请取消并重新创建任务。",
+        });
+        task.agentSubmission = "submitted";
+        this.persist(true);
+        return { ok: true, observation: "用户核对已提交" };
       }
       const w = win as WindowInfo | null;
       if (!w) return { ok: false, error: "目标窗口句柄丢失" };
       await desktopDriver.focusWindow(w);
+      this.checkControl(task);
+      task.agentSubmission = "pending";
+      this.persist(true);
       const typed = await desktopDriver.typeIntoWindow(w, taskText);
       if (!typed.ok) return { ok: false, error: `输入失败：${typed.output.slice(0, 160)}` };
       const p = profile as AppProfile;
       const submitKeys = p.submitKeys || "enter";
+      this.checkControl(task);
       const submitted = await desktopDriver.pressKeysForWindow(w, submitKeys);
       if (!submitted.ok) return { ok: false, error: `提交失败：${submitted.output.slice(0, 160)}` };
+      task.agentSubmission = "submitted";
+      this.persist(true);
       step.observation = `已向「${w.title.slice(0, 60)}」输入 ${taskText.length} 字符并按 ${submitKeys} 提交`;
       return { ok: true, observation: step.observation };
     });

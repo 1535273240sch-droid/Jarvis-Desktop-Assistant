@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
+import { configManager } from "./config";
 import { logger } from "./logger";
 import { appCatalog } from "./app-catalog";
 import { externalMcp } from "./mcp-external";
 import { desktopController } from "./desktop-control";
 import { safetyManager } from "./safety";
-import { isStopped } from "./emergency-stop";
+import { checkPoint, isStopped } from "./emergency-stop";
 import type { AppProfile } from "../common/types";
 
 /**
@@ -132,6 +133,7 @@ $p=Get-Process -Id $pid2 -ErrorAction SilentlyContinue
 
   /** 把窗口带到前台 */
   async focusWindow(win: WindowInfo): Promise<boolean> {
+    checkPoint();
     const ok = await this.ps(
       `Add-Type @"
 using System;
@@ -156,6 +158,7 @@ if ($p -and $p.MainWindowHandle -ne 0) { [FW]::ShowWindow($p.MainWindowHandle, 9
     const candidates = await appCatalog.resolve(name);
     for (const app of candidates.slice(0, 3)) {
       const script = buildStartProcessScript({ launchPath: app.launchPath, args, kind: app.kind });
+      checkPoint();
       const ok = await this.ps(script, 20_000).then((r) => /ok/.test(r)).catch(() => false);
       if (ok) {
         safetyManager.audit("task_launch_app", { name, resolved: app.name });
@@ -196,14 +199,19 @@ if ($p -and $p.MainWindowHandle -ne 0) { [FW]::ShowWindow($p.MainWindowHandle, 9
   /* ---------------- 动作原语（带核对与回退） ---------------- */
 
   /** 检查目标窗口是否仍有效且（可选）处于前台。变化返回 false（调用方必须停下重新定位） */
-  async verifyWindow(win: WindowInfo, requireForeground: boolean): Promise<boolean> {
+  async verifyWindow(win: WindowInfo, requireForeground: boolean, allowReturnFromPanel = false): Promise<boolean> {
     if (isStopped()) return false;
     const wins = await this.listWindows();
-    const still = wins.some((w) => w.hwnd === win.hwnd && w.processName === win.processName);
+    const still = wins.some((w) => w.hwnd === win.hwnd && w.processName === win.processName && w.title === win.title);
     if (!still) return false;
     if (requireForeground) {
       const fg = await this.foregroundWindow();
-      return Boolean(fg && fg.hwnd === win.hwnd);
+      if (fg?.hwnd === win.hwnd && fg.title === win.title) return true;
+      // 审批时面板会占用焦点。只在焦点仍归 Jarvis 时返回已核验的原窗口。
+      if (!allowReturnFromPanel || fg?.hwnd !== process.pid) return false;
+      if (!(await this.focusWindow(win))) return false;
+      const restored = await this.foregroundWindow();
+      return restored?.hwnd === win.hwnd && restored.title === win.title;
     }
     return true;
   }
@@ -215,8 +223,7 @@ if ($p -and $p.MainWindowHandle -ne 0) { [FW]::ShowWindow($p.MainWindowHandle, 9
     }
     const viaMcp = await this.mcpAction("Type", { text });
     if (viaMcp) return viaMcp;
-    const msg = await desktopController.typeText(text);
-    return { ok: !msg.includes("拒绝"), output: msg };
+    return desktopController.typeText(text, () => this.verifyWindow(win, true, configManager.get().confirmHighRisk));
   }
 
   /** 向已聚焦的目标窗口发送按键 */
@@ -226,8 +233,7 @@ if ($p -and $p.MainWindowHandle -ne 0) { [FW]::ShowWindow($p.MainWindowHandle, 9
     }
     const viaMcp = await this.mcpAction("Shortcut", { combo });
     if (viaMcp) return viaMcp;
-    const msg = await desktopController.pressKeys(combo);
-    return { ok: !msg.includes("拒绝"), output: msg };
+    return desktopController.pressKeys(combo, () => this.verifyWindow(win, true, configManager.get().confirmHighRisk));
   }
 
   /** 剪贴板读取（结果提取用，经 Windows-MCP；不可用时返回 null） */

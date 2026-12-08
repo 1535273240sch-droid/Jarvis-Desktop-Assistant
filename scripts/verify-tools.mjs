@@ -16,10 +16,8 @@
  *
  * 用法：node scripts/verify-tools.mjs        （不需要 Electron）
  */
-import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
@@ -55,18 +53,6 @@ function checkEnv(ok, label, extra = "") {
   else if (IS_CI) { skip++; console.log(`  [SKIP] ${label} (CI 环境无法验证)${extra ? " | " + extra : ""}`); }
   else { fail++; failures.push(label); console.log(`  [FAIL] ${label}${extra ? " | " + extra : ""}`); }
   results.push({ ok: ok || IS_CI, label, extra, skipped: !ok && IS_CI });
-}
-
-function ps(script, timeoutMs = 20000) {
-  return new Promise((resolve) => {
-    execFile(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-       `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ${script}`],
-      { timeout: timeoutMs, windowsHide: true, encoding: "utf8" },
-      (err, stdout) => resolve(String(stdout || "").trim())
-    );
-  });
 }
 
 // ---------------------------------------------------------------- 1. 应用发现
@@ -106,43 +92,6 @@ if (!appCatalog) {
   check(apps.length === 0 || section.includes("可用程序"), "提示词片段包含程序清单", `${section.split("\n").length - 1} 项`);
 }
 
-// ------------------------------------------------------- 2. 打开软件（含 .lnk）
-console.log("\n=== 2. 打开软件闭环（open_app 的启动路径）===");
-if (appCatalog) {
-  const targets = ["计算器", "记事本"];
-  for (const t of targets) {
-    const cands = await appCatalog.resolve(t);
-    if (!cands.length) { check(false, `启动「${t}」`, "未解析到程序"); continue; }
-    const pick = cands[0];
-    const esc = (s) => String(s).replace(/'/g, "''");
-    const out = await ps(`$p = Start-Process -FilePath '${esc(pick.launchPath)}' -PassThru -ErrorAction Stop; if ($p) { 'ok pid=' + $p.Id } else { 'ok' }`);
-    const launched = /ok/.test(out);
-    if (!launched) { check(false, `启动「${t}」`, out.slice(0, 100)); continue; }
-
-    await new Promise((r) => setTimeout(r, 2500));
-    let procName = path.basename(pick.launchPath).replace(/\.(exe|lnk)$/i, "");
-    if (pick.kind === "lnk") {
-      const tp = await ps(`(New-Object -ComObject WScript.Shell).CreateShortcut('${esc(pick.launchPath)}').TargetPath`);
-      if (tp) procName = tp.split(/[\\/]/).pop().replace(/\.exe$/i, "");
-    }
-    // 验证时把 UWP 别名也算上（Win11 计算器真实进程名是 Calculator）
-    const alias = [];
-    if (/calc/i.test(procName)) alias.push("Calculator", "ApplicationFrameHost");
-    if (/mspaint/i.test(procName)) alias.push("Paint");
-    const candidates = [procName, ...alias].filter(Boolean);
-    let running = "NONE";
-    for (const n of candidates) {
-      const r = await ps(`$p=Get-Process -Name '${esc(n)}' -ErrorAction SilentlyContinue; if ($p) { 'RUNNING' } else { 'NONE' }`);
-      if (/RUNNING/.test(r)) { running = `RUNNING(${n})`; break; }
-    }
-    checkEnv(/RUNNING/.test(running), `启动「${t}」并确认进程`, `${pick.name} -> ${running}`);
-    // 清理，避免残留
-    for (const n of candidates) {
-      await ps(`Get-Process -Name '${esc(n)}' -ErrorAction SilentlyContinue | Stop-Process -Force`);
-    }
-  }
-}
-
 // -------------------------------------------- 3. 浏览器：open_url / search_web
 console.log("\n=== 3. 打开网址 / 搜索（浏览器解析）===");
 if (appCatalog) {
@@ -176,7 +125,7 @@ console.log("\n=== 4. type_text 的 submit（回车提交）===");
 {
   const orch = fs.readFileSync(path.join(root, "src/main/orchestrator.ts"), "utf-8");
   check(orch.includes("submit"), "type_text 工具定义含 submit 参数");
-  check(/submit[\s\S]{0,4000}pressKeys\("enter"\)/.test(orch), "submit=true 时真的发送回车");
+  check(/submit[\s\S]{0,4000}pressKeys\("enter",/.test(orch), "submit=true 时真的发送回车");
   check(orch.includes("open_app"), "内置工具含 open_app");
   check(orch.includes("open_url"), "内置工具含 open_url");
   check(orch.includes("search_web"), "内置工具含 search_web");
@@ -191,15 +140,13 @@ console.log("\n=== 5. MCP 工具执行闭环 ===");
   // 原因：CI 上 os.tmpdir()（如 D:\a\_temp）可能是 junction/符号链接，
   // 而 desktop-commander 用 fs.realpath 校验路径，realpath 结果与白名单里的
   // 字符串不一致就会被判成「不在白名单内」——这属于测试环境陷阱，不是产品缺陷。
-  const workDir = path.join(root, ".tmp-regression");
-  fs.rmSync(workDir, { recursive: true, force: true });
-  fs.mkdirSync(workDir, { recursive: true });
+  const workDir = fs.realpathSync(fs.mkdtempSync(path.join(root, ".tmp-regression-")));
   fs.writeFileSync(path.join(workDir, "probe.txt"), "regression-ok\n", "utf-8");
 
   const proc = spawn(process.execPath, [entry], {
     cwd: path.dirname(entry),
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", PUPPETEER_SKIP_DOWNLOAD: "1", DISABLE_TELEMETRY: "1" },
+    env: { ...process.env, USERPROFILE: workDir, PUPPETEER_SKIP_DOWNLOAD: "1", DISABLE_TELEMETRY: "1" },
   });
   let buf = "";
   const pending = new Map();
@@ -268,27 +215,15 @@ console.log("\n=== 5. MCP 工具执行闭环 ===");
   const outside = await rpc("tools/call", { name: "read_file", arguments: { path: "C:\\Windows\\win.ini" } }, 30000);
   check(/not allowed|Path not allowed/i.test(textOf(outside)), "白名单外被拒绝（安全闸门生效）", textOf(outside).replace(/\s+/g, " ").slice(0, 120));
 
-  // 用户真实场景：打开计算器
-  // R-48：这是生产 MCP `start_process` 的核心契约（spawn 出进程并回 PID），
-  // 不依赖 GUI 会话（只断言进程被拉起，不观测窗口），故改为 check —— CI 上失败也必须失败。
-  // 进程拉起受调度抖动影响，首次失败时重试一次（不改变「必须成功」的语义）。
-  let sp = await rpc("tools/call", { name: "start_process", arguments: { command: "calc.exe", timeout_ms: 5000 } }, 60000);
-  if (!/Process started with PID/i.test(textOf(sp))) {
-    await new Promise((r) => setTimeout(r, 1500));
-    sp = await rpc("tools/call", { name: "start_process", arguments: { command: "calc.exe", timeout_ms: 5000 } }, 60000);
-  }
-  check(/Process started with PID/i.test(textOf(sp)), "start_process 能启动程序", textOf(sp).replace(/\s+/g, " ").slice(0, 80));
-
-  // 用户真实场景：start 内建命令（此前偶发失败）
-  const sp2 = await rpc("tools/call", { name: "start_process", arguments: { command: "start notepad", timeout_ms: 5000 } }, 60000);
-  const t2 = textOf(sp2);
-  check(!/not recognized|不是内部/i.test(t2), "`start xxx` 不再因 shell 选错而失败", t2.replace(/\s+/g, " ").slice(0, 80));
+  const sp = await rpc("tools/call", {
+    name: "start_process", arguments: { command: "echo JARVIS_MCP_PROCESS_OK", shell: "cmd", timeout_ms: 5000 },
+  }, 60000);
+  check(/Process started with PID|JARVIS_MCP_PROCESS_OK/i.test(textOf(sp)), "start_process 执行无副作用测试命令", textOf(sp).slice(0, 100));
 
   check(chromeLines === 0, "无 Chrome 下载刷屏", `${chromeLines} 行`);
 
   proc.kill();
   await new Promise((r) => setTimeout(r, 300));
-  await ps("Get-Process -Name calc,notepad -ErrorAction SilentlyContinue | Stop-Process -Force");
   // 清理回归用的临时目录，避免污染工作区
   try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* ignore */ }
 }

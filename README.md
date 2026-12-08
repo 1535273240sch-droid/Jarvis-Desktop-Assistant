@@ -4,7 +4,7 @@
 
 ![Version](https://img.shields.io/badge/Version-v1.5.x-blue?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(64--bit)-0078D4?style=flat-square&logo=windows11)
-![Electron](https://img.shields.io/badge/Electron-34.0-47848F?style=flat-square&logo=electron)
+![Electron](https://img.shields.io/badge/Electron-45-47848F?style=flat-square&logo=electron)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript)
 ![Graphics](https://img.shields.io/badge/Graphics-WebGPU%20%7C%20WGSL-E10098?style=flat-square)
 ![Protocol](https://img.shields.io/badge/Protocol-WebSocket%20%2B%20MCP%20JSON--RPC-brightgreen?style=flat-square)
@@ -23,7 +23,7 @@
 
 | 维度指标 | 规范标准 |
 |---|---|
-| **宿主运行时** | **Electron 34** + **TypeScript 5.7**（Node.js 22 LTS） |
+| **宿主运行时** | **Electron 45** + **TypeScript 5.7**（构建环境 Node.js 22） |
 | **图形渲染** | **WebGPU API** + **WGSL 硬件级着色器**（支持流体光影折射） |
 | **适配平台** | Windows 10 / Windows 11（64 位），显卡驱动支持 WebGPU |
 | **网络协议** | 实时全双工 WebSocket（PCM16 音频）/ JSON-RPC 2.0（MCP over stdio）/ HTTPS |
@@ -38,7 +38,7 @@
 | 🔮 **WebGPU 流体玻璃球** | 采用 WGSL 原生编写的高性能流体玻璃球着色器，涵盖 136 项 uniform 实时参数；6 态核心状态机架构（`idle` 待机 / `listening` 拾音 / `thinking` 思维链 / `executing` 工具执行 / `speaking` 发音 / `error` 告警）；具备透明区域点击物理穿透、球体任意拖拽与坐标记忆，支持 80~400px 无级缩放与状态自适应微变形。 |
 | 🎙️ **实时全双工语音** | 基于纯原生 WebSocket 双向流式通信，24kHz 单声道无压缩 PCM16，端到端延迟低至几百毫秒；支持**用户开口即打断**（毫秒级清空本地音频播放缓冲并下发 `response.cancel`）；服务端集成智能 Server VAD 自动端点检测断句。 |
 | ⚙️ **MCP 桌面工具执行引擎** | 原生内置 21 项桌面自动化基础工具；深度剪裁集成官方 MCP `@wonderwhy-er/desktop-commander`（保留 12 项精选工具）；支持外部生态 Windows-MCP 预设工具一键无缝接入，全流程经由安全决策闸门并在本地写入脱敏审计。 |
-| 👁️ **多模态物理屏幕理解** | `desktopCapturer` 结合高精度 Win32 物理坐标自适应换算，支持活动窗口截屏或多屏拼接截取；坐标向量实时喂入多模态大模型，回传物理级准星坐标用于模拟鼠标单击、双击、拖拽、富文本输入与键盘复合快捷键。 |
+| 👁️ **多模态物理屏幕理解** | `desktopCapturer` 结合高精度 Win32 物理坐标自适应换算，支持活动窗口截屏或主显示器截屏；坐标向量实时喂入多模态大模型，回传物理级准星坐标用于模拟鼠标单击、双击、拖拽、富文本输入与键盘复合快捷键。 |
 | 🛰️ **长任务异步编排中枢** | 支持三大类自动化长程任务：全网浏览器深度搜索汇总、调度外部 Coding Agent 代码编写、即时通讯草稿生成（严格遵循仅存草稿、需人工确认核验安全红线）；具备独立任务进度仪表盘与日志分页回溯。 |
 | 🎵 **现场 AI 音乐合成与演唱** | 语音触发“唱首歌”指令，即可异步调用音乐生成模型现场作曲编曲并合成带人声高保真音频，生成过程每隔 5 秒语音温和播报进度，异常透明降级处理。 |
 
@@ -104,10 +104,10 @@ npm run dist
 ## 🛡️ 安全合规与防御红线
 
 1. **绝对零硬编码**：安装包与仓库严禁内置任何敏感 Token，本地配置安全存放于用户 `%APPDATA%\jarvis-desktop-assistant\config.json`；
-2. **硬件操作独立授权**：屏幕录制、键鼠物理模拟默认提示授权，用户一旦主动撤回，全局永久停用并记录在 `authorization-revoked.json`；
+2. **硬件操作独立授权**：首次使用前在「设置 → 能力授权」按需开启屏幕录制和键鼠控制，用户一旦主动撤回，保持停用直至用户明确再次授权，撤回记录保存在 `authorization-revoked.json`；
 3. **关键操作人工干预**：对外发送邮件/消息及任何支付行为强制每次阻断并弹窗等待人工二次确认，自动化模式绝不豁免；
 4. **全局一键急停**：任何时刻按下 `Ctrl + Alt + X` 立刻取消任务队列、阻断新的工具调用并打断语音播报；对**已启动的外部子进程不做强杀**（如需彻底结束请手动关闭对应进程）；
-5. **审计全脱敏**：本地 `audit.jsonl` 自动剔除所有对话正文、短信验证码、登录密码与 API 密钥。
+5. **审计全脱敏**：工具审计优先记录工具名、结果、耗时与内容长度。用户选择保存的 API Key 使用 Windows 凭据保护；环境变量提供的 Key 仅在运行时读取。
 
 ---
 

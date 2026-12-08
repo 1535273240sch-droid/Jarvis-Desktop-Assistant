@@ -3,7 +3,8 @@ import { spawn, spawnSync, ChildProcess } from "node:child_process";
 import { logger } from "./logger";
 import { safetyManager } from "./safety";
 import { configManager } from "./config";
-import { isStopped, onStop } from "./emergency-stop";
+import { getTriggerCount, isStopped, onStop } from "./emergency-stop";
+import { isAuthorized, type Capability } from "./authorization";
 import { sanitizeToolOutput } from "./prompt-guard";
 import type { McpServerConfig, SecurityConfirmRequest } from "../common/types";
 
@@ -150,8 +151,8 @@ class ExternalMcpManager extends EventEmitter {
       name: rt.config.name,
       ready: rt.ready,
       toolCount: rt.tools.length,
-      error: rt.lastError,
-      command: `${rt.config.command} ${(rt.config.args || []).join(" ")}`.trim(),
+      error: rt.lastError ? "连接或工具发现失败。" : undefined,
+      command: rt.config.command,
     }));
   }
 
@@ -188,16 +189,17 @@ class ExternalMcpManager extends EventEmitter {
     this.servers.set(cfg.name, rt);
 
     try {
+      const { STEPFUN_API_KEY, GH_TOKEN, GITHUB_TOKEN, NODE_OPTIONS, ...env } = process.env;
       rt.proc = spawn(cfg.command, cfg.args || [], {
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, ...(cfg.env || {}) },
+        env: { ...env, ...(cfg.env || {}) },
         shell: process.platform === "win32", // npx/npm 这类 .cmd 需要 shell
       });
     } catch (e) {
       rt.lastError = `启动失败：${(e as Error).message}`;
       logger.errorCategorized("tool_unavailable", "ExtMCP", `外部 MCP「${cfg.name}」${rt.lastError}`, {
         handled: true,
-        context: { command: cfg.command, args: cfg.args },
+        context: { server: cfg.name },
       });
       return false;
     }
@@ -205,7 +207,7 @@ class ExternalMcpManager extends EventEmitter {
     rt.proc.stdout?.on("data", (chunk: Buffer) => this.onStdout(rt, chunk));
     rt.proc.stderr?.on("data", (chunk: Buffer) => {
       const s = chunk.toString().trim();
-      if (s) logger.warn(`[ExtMCP:${cfg.name}] ${s.slice(0, 300)}`);
+      if (s) logger.warn(`[ExtMCP:${cfg.name}] 子进程报告诊断信息`);
     });
     rt.proc.on("exit", (code, signal) => {
       logger.warn(`[ExtMCP] 「${cfg.name}」子进程退出 code=${code} signal=${signal}`);
@@ -224,7 +226,7 @@ class ExternalMcpManager extends EventEmitter {
     });
     rt.proc.on("error", (err) => {
       rt.lastError = err.message;
-      logger.errorCategorized("tool_unavailable", "ExtMCP", `外部 MCP「${cfg.name}」进程错误：${err.message}`, {
+      logger.errorCategorized("tool_unavailable", "ExtMCP", `外部 MCP「${cfg.name}」进程错误：${(err as NodeJS.ErrnoException).code || err.name}`, {
         handled: true,
       });
     });
@@ -243,7 +245,7 @@ class ExternalMcpManager extends EventEmitter {
       rt.lastError = `初始化失败：${(e as Error).message}`;
       logger.errorCategorized("tool_unavailable", "ExtMCP", `外部 MCP「${cfg.name}」${rt.lastError}`, {
         handled: true,
-        context: { command: cfg.command, args: cfg.args },
+        context: { server: cfg.name },
       });
       return false;
     }
@@ -420,6 +422,15 @@ class ExternalMcpManager extends EventEmitter {
     if (!found) return { ok: false, output: `未找到外部工具 ${fullName}` };
     const { rt, toolName } = found;
     const started = Date.now();
+    const stopCount = getTriggerCount();
+    const capabilities: Partial<Record<string, Capability>> = {
+      Snapshot: "screen-capture", Screenshot: "screen-capture",
+      Click: "mouse-control", Move: "mouse-control", Scroll: "mouse-control", MultiSelect: "mouse-control",
+      Type: "keyboard-control", Shortcut: "keyboard-control", MultiEdit: "keyboard-control", Clipboard: "keyboard-control",
+    };
+    const capability = capabilities[toolName];
+    const allowed = (required?: Capability) => !required || isAuthorized(required);
+    if (!allowed(capability)) return { ok: false, output: "桌面能力尚未授权或已撤回。", rejected: true };
 
     // 0) 急停：阻断一切新的外部 MCP 动作（A4）
     if (isStopped()) {
@@ -433,6 +444,9 @@ class ExternalMcpManager extends EventEmitter {
 
     // 1) ActionPolicy 语义分类（项目书 P0）
     const cls = safetyManager.classifyAction(rt.config.name, toolName, args);
+
+    const externalSend = cls.category === "external_send" ? "external-send" : undefined;
+    if (!allowed(externalSend)) return { ok: false, output: "对外发送能力尚未授权。", rejected: true };
 
     // 2) 强制独立确认类：对外发送 / 支付账号 / 未知工具 —— 不受 confirmHighRisk 豁免
     if (cls.needsConfirm) {
@@ -472,16 +486,18 @@ class ExternalMcpManager extends EventEmitter {
       }
     }
 
-    // 4) 执行（超时可由任务引擎按步骤收紧；不再固定 90 秒）
+    if (isStopped() || getTriggerCount() !== stopCount || this.servers.get(rt.config.name) !== rt || !allowed(capability) || !allowed(externalSend)) {
+      return { ok: false, output: "调用或授权已失效，请重新发起。", rejected: true };
+    }
+    // 4) 执行
     try {
       const res = await this.rpc(rt, "tools/call", { name: toolName, arguments: args }, opts.timeoutMs ?? 90_000);
       const dur = Date.now() - started;
       if (res.error) {
         safetyManager.auditToolCall(fullName, args, "error", dur, res.error.message);
-        logger.errorCategorized("tool_execution", "ExtMCP", `外部工具 ${fullName} 报错：${res.error.message}`, {
+        logger.errorCategorized("tool_execution", "ExtMCP", `外部工具 ${fullName} 返回协议错误`, {
           tool: fullName,
           handled: true,
-          context: { args: JSON.stringify(args).slice(0, 400) },
         });
         return { ok: false, output: `工具执行出错：${res.error.message}` };
       }
@@ -494,7 +510,7 @@ class ExternalMcpManager extends EventEmitter {
       const isError = Boolean(res.result?.isError);
       safetyManager.auditToolCall(fullName, args, isError ? "failed" : "success", dur, text);
       if (isError) {
-        logger.errorCategorized("tool_execution", "ExtMCP", `外部工具 ${fullName} 返回错误：${text.slice(0, 300)}`, {
+        logger.errorCategorized("tool_execution", "ExtMCP", `外部工具 ${fullName} 返回错误`, {
           tool: fullName,
           handled: true,
         });
@@ -505,7 +521,7 @@ class ExternalMcpManager extends EventEmitter {
     } catch (e) {
       const dur = Date.now() - started;
       safetyManager.auditToolCall(fullName, args, "error", dur, (e as Error).message);
-      logger.errorCategorized("tool_execution", "ExtMCP", `外部工具 ${fullName} 异常：${(e as Error).message}`, {
+      logger.errorCategorized("tool_execution", "ExtMCP", `外部工具 ${fullName} 调用异常`, {
         tool: fullName,
         handled: true,
       });

@@ -154,7 +154,7 @@ class MemoryStore {
       this.data.facts.splice(0, this.data.facts.length - MAX_FACTS);
     }
     this.flush(); // 事实是显式指令，立即落盘
-    logger.info(`[Memory] 已记住：${t}`);
+    logger.info("[Memory] 已记住一条事实");
     return true;
   }
 

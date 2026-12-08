@@ -5,7 +5,7 @@ import { logger } from "./logger";
 import { configManager } from "./config";
 import { IPC } from "../common/types";
 import type { SecurityConfirmRequest, SecurityConfirmResponse } from "../common/types";
-import { redactArgs, redactText, pruneJsonlFile } from "./log-redact";
+import { redactArgs, pruneJsonlFile } from "./log-redact";
 import { setCommandAssessor, classifyTool } from "./action-policy";
 import type { ActionClassification } from "./action-policy";
 
@@ -71,12 +71,14 @@ class SafetyManager {
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     this.auditPath = path.join(dir, "audit.jsonl");
 
-    ipcMain.on(IPC.TOOL_CONFIRM_RESPONSE, (_e, res: SecurityConfirmResponse) => {
+    ipcMain.on(IPC.TOOL_CONFIRM_RESPONSE, (event, res: SecurityConfirmResponse) => {
+      const panel = this.panelWindow?.();
+      if (!panel || event.sender !== panel.webContents || event.senderFrame !== panel.webContents.mainFrame || !res) return;
       const p = this.pending.get(res.requestId);
       if (p) {
         clearTimeout(p.timer);
         this.pending.delete(res.requestId);
-        p.resolve(Boolean(res.approved));
+        p.resolve(res.approved === true);
       }
     });
   }
@@ -153,8 +155,8 @@ class SafetyManager {
   async requestConfirmation(req: SecurityConfirmRequest, timeoutMs = 60_000): Promise<boolean> {
     const win = this.panelWindow?.();
     if (!win || win.isDestroyed()) {
-      logger.warn("[Safety] 聊天面板不可用，高风险操作按「拒绝」处理:", req.title);
-      this.audit("confirm_unavailable", { req, approved: false });
+      logger.warn("[Safety] 聊天面板不可用，高风险操作已拒绝");
+      this.audit("confirm_unavailable", { requestId: req.requestId, actionType: req.actionType });
       return false;
     }
 
@@ -169,18 +171,26 @@ class SafetyManager {
     return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(req.requestId);
-        logger.warn("[Safety] 确认请求超时，按「拒绝」处理:", req.title);
-        this.audit("confirm_timeout", { req, approved: false });
+        logger.warn("[Safety] 确认请求超时，操作已拒绝");
+        this.audit("confirm_timeout", { requestId: req.requestId, actionType: req.actionType });
         resolve(false);
       }, timeoutMs);
 
       this.pending.set(req.requestId, { resolve, timer });
       win.webContents.send(IPC.TOOL_CONFIRM_REQUEST, req);
-      this.audit("confirm_requested", { req });
+      this.audit("confirm_requested", { requestId: req.requestId, actionType: req.actionType, riskLevel: req.riskLevel });
     });
   }
 
   /** 写审计日志（JSONL，只追加）。payload 先做敏感字段脱敏再落盘 */
+  cancelConfirmations(): void {
+    for (const { timer, resolve } of this.pending.values()) {
+      clearTimeout(timer);
+      resolve(false);
+    }
+    this.pending.clear();
+  }
+
   audit(event: string, payload: Record<string, unknown>): void {
     const line = JSON.stringify({
       ts: new Date().toISOString(),
@@ -204,10 +214,10 @@ class SafetyManager {
   ): void {
     this.audit("tool_call", {
       toolName,
-      args: redactArgs(args),
+      argumentCount: Object.keys(args ?? {}).length,
       outcome,
       durationMs,
-      resultPreview: resultPreview ? redactText(resultPreview.slice(0, 500)) : undefined,
+      resultLength: resultPreview?.length,
     });
   }
 

@@ -103,7 +103,7 @@ switch (task) {
 
   case "verify-app-e2e":
     // R-49：把应用内真实端到端联调接入统一入口（此前脚本存在但无任何入口调用）。
-    node(resolve(root, "scripts/verify-app-e2e.mjs"));
+    node(resolve(root, "scripts/verify-app-e2e.mjs"), process.argv.slice(3));
     break;
 
   default:

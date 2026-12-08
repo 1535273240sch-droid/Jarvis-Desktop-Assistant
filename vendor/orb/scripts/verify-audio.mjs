@@ -25,8 +25,8 @@ try {
         webApply(exported, bands);
         assert.deepEqual(actual, exported, `${style}/${state}: Web mismatch`);
         assert.ok([...actual].every(Number.isFinite));
-        if (!audio.audioStyleStrengths[style] || Object.values(bands).every(v => v === 0)) {
-          assert.deepEqual([...actual], seed, `${style}/${state}: unsupported or silence changed`);
+        if (Object.values(bands).every(v => v === 0)) {
+          assert.deepEqual([...actual], seed, `${style}/${state}: silence changed`);
         } else {
           assert.notDeepEqual([...actual], seed, `${style}/${state}: audio did not change uniforms`);
         }
@@ -42,5 +42,5 @@ try {
     }
   }
   await writeFile("output/audio-qa/native-check.swift", nativeHelper + nativeChecks.join("\n") + '\nprint("Swift audio parity passed")\n');
-  console.log("Audio: all 13 presets × both states verified; six supported, seven unchanged; Web parity and invalid input checks passed.");
+  console.log("Audio: all 13 presets × both states verified; silent bands leave uniforms unchanged; Web parity and invalid input checks passed.");
 } finally { await server.close(); }

@@ -114,13 +114,16 @@ export class RealtimeClient extends EventEmitter {
       return;
     }
 
-    this.ws.on("open", () => {
+    const socket = this.ws;
+    socket.on("open", () => {
+      if (this.ws !== socket) return;
       this.connecting = false;
       this.reconnectAttempts = 0;
       logger.info("[Realtime] WebSocket 已连接，等待 session.created");
     });
 
-    this.ws.on("message", (raw: WebSocket.RawData) => {
+    socket.on("message", (raw: WebSocket.RawData) => {
+      if (this.ws !== socket) return;
       let evt: any;
       try {
         evt = JSON.parse(raw.toString());
@@ -131,17 +134,18 @@ export class RealtimeClient extends EventEmitter {
       this.handleServerEvent(evt);
     });
 
-    this.ws.on("error", (err: Error) => {
+    socket.on("error", (err: Error) => {
+      if (this.ws !== socket) return;
       this.connecting = false;
       logger.error("[Realtime] WebSocket 错误:", err.message);
       this.emit("error", `连接异常：${err.message}`, false);
     });
 
-    this.ws.on("close", (code: number, reason: Buffer) => {
+    socket.on("close", (code: number) => {
+      if (this.ws !== socket) return;
       this.connecting = false;
       this.ws = null;
-      const r = reason?.toString?.() || "";
-      logger.warn(`[Realtime] 连接关闭 code=${code} reason=${r}`);
+      logger.warn(`[Realtime] 连接关闭 code=${code}`);
       this.stopTimers();
 
       if (this.intentionalClose) {
@@ -188,6 +192,8 @@ export class RealtimeClient extends EventEmitter {
   disconnect(): void {
     this.intentionalClose = true;
     this.shouldReconnect = false;
+    this.connecting = false;
+    this.pendingToolCalls.clear();
     this.stopTimers();
     if (this.ws) {
       try {
@@ -440,6 +446,7 @@ export class RealtimeClient extends EventEmitter {
         // 而挂起等待一个永不到来的 response.done，表现为重建后助手彻底不再回应。
         this.responseActive = false;
         this.pendingResponseRequest = false;
+        this.pendingToolCalls.clear();
         this.sendSessionUpdate();
         // 重建场景：回注上下文（connect 前注册的监听会在这里触发）
         this.emit("sessionCreated");
@@ -472,7 +479,7 @@ export class RealtimeClient extends EventEmitter {
       case "input_audio_buffer.speech_interrupted":
       case "input_audio_buffer.speech_started_interrupted": {
         const partial = String(evt.transcript || evt.text || evt.delta || this.userTranscriptBuffer || "");
-        logger.info(`[Realtime] 检测到用户打断（speech_interrupted），已转写片段="${partial.slice(0, 60)}"`);
+        logger.info("[Realtime] 检测到用户打断（speech_interrupted）");
         this.emit("bargeIn", partial);
         break;
       }
@@ -706,7 +713,7 @@ export class RealtimeClient extends EventEmitter {
       };
 
       // 1) 先注册：新会话建立后回注历史
-      this.once("sessionCreated", () => {
+      const restoreContext = () => {
         try {
           for (const item of digest) {
             this.send({
@@ -723,7 +730,8 @@ export class RealtimeClient extends EventEmitter {
           logger.error("[Realtime] 上下文回注失败:", e);
         }
         setTimeout(finish, 300);
-      });
+      };
+      this.once("sessionCreated", restoreContext);
 
       // 2) 再断开并重连
       this.intentionalClose = false;
@@ -737,13 +745,15 @@ export class RealtimeClient extends EventEmitter {
         }
         this.ws = null;
       }
-      setTimeout(() => {
-        this.intentionalClose = false;
-        this.connect();
-      }, 400);
+      this.connecting = false;
+      this.stopTimers();
+      this.connect();
 
       // 兜底：最多等 12 秒
-      setTimeout(finish, 12_000);
+      setTimeout(() => {
+        this.removeListener("sessionCreated", restoreContext);
+        finish();
+      }, 12_000);
     });
 
     logger.info("[Realtime] 会话重建流程结束");

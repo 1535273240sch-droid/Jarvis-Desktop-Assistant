@@ -106,6 +106,8 @@ export interface ScreenLayout {
   displays: Rect[];
 }
 
+export type DesktopActionResult = { ok: boolean; output: string };
+
 class DesktopController {
   private highlight = new HighlightOverlay();
   /** R-26：typeText 的进程内串行队列，避免并发输入时 A 的文本粘进 B 的目标窗口 */
@@ -195,21 +197,22 @@ class DesktopController {
     y: number,
     button: "left" | "right" | "double" = "left",
     label?: string
-  ): Promise<string> {
+  ): Promise<DesktopActionResult> {
     // 0) 授权
     const auth = this.ensureAuthorized("mouse-control");
-    if (auth) return auth;
+    if (auth) return { ok: false, output: auth };
 
     // 1) 坐标校验：越界直接拒绝，绝不静默 clamp
     if (!Number.isFinite(x) || !Number.isFinite(y) || !this.isOnScreen({ x, y })) {
       const { virtual } = this.getScreenLayout();
       safetyManager.audit("desktop_click_rejected", { x, y, reason: "out_of_screen", virtual });
-      return `坐标 (${x}, ${y}) 不在屏幕范围内（虚拟桌面 ${virtual.width}x${virtual.height}），已拒绝执行。`;
+      return { ok: false, output: `坐标 (${x}, ${y}) 不在屏幕范围内，已拒绝执行。` };
     }
 
     try {
       // 2) 预览：移到目标 + 高亮 + 延时
       const delay = configManager.get().previewDelayMs;
+      checkPoint();
       await this.ps(`
 Add-Type @"
 using System;
@@ -234,7 +237,9 @@ public class M {
         label
       );
       this.highlight.hide();
-      if (!confirmed) return "用户拒绝该点击操作。";
+      if (!confirmed) return { ok: false, output: "用户拒绝该点击操作。" };
+      const revoked = this.ensureAuthorized("mouse-control");
+      if (revoked) return { ok: false, output: revoked };
 
       // 4) 执行
       checkPoint();
@@ -269,14 +274,12 @@ ${button === "double" ? "Start-Sleep -Milliseconds 80\n" + downUp : ""}
         foregroundWindow: fg,
       });
       logger.info(`[Desktop] 已完成 ${button} 点击 (${Math.round(x)}, ${Math.round(y)})`);
-      return `已${button === "double" ? "双击" : "点击"}坐标 (${Math.round(x)}, ${Math.round(y)})${
-        label ? `（${label}）` : ""
-      }`;
+      return { ok: true, output: `已${button === "double" ? "双击" : "点击"}坐标 (${Math.round(x)}, ${Math.round(y)})` };
     } catch (e) {
       this.highlight.hide();
       if (isEmergencyStopError(e)) {
         safetyManager.audit("desktop_click_aborted", { x, y, reason: "emergency_stop" });
-        return "已触发全局急停（Ctrl+Alt+X），点击被中断。";
+        return { ok: false, output: "已触发全局急停，点击被中断。" };
       }
       throw e;
     }
@@ -365,16 +368,16 @@ public class S {
   }
 
   /** 键盘文本输入（先校验前台窗口焦点，敏感内容默认拦截） */
-  async typeText(text: string): Promise<string> {
+  async typeText(text: string, verifyTarget?: () => Promise<boolean>): Promise<DesktopActionResult> {
     const auth = this.ensureAuthorized("keyboard-control");
-    if (auth) return auth;
-    if (!text) return "没有要输入的文本。";
+    if (auth) return { ok: false, output: auth };
+    if (!text) return { ok: false, output: "没有要输入的文本。" };
 
     // 敏感输入默认拦截（T07 第 5 节）
     const sens = this.sensitiveHit(text);
     if (sens && !configManager.get().allowSensitiveInput) {
       safetyManager.audit("desktop_type_blocked", { reason: "sensitive_input", matched: sens, length: text.length });
-      return `检测到敏感内容（${sens}）。为保护你的账号安全，密码/验证码类内容请自行输入，助手不会代填。`;
+      return { ok: false, output: "检测到敏感内容，请自行输入。" };
     }
 
     const confirmed = await this.confirm(
@@ -382,12 +385,15 @@ public class S {
       "键盘输入",
       `将向当前前台窗口输入 ${text.length} 个字符：${text.slice(0, 80)}${text.length > 80 ? "…" : ""}`
     );
-    if (!confirmed) return "用户拒绝该输入操作。";
+    if (!confirmed) return { ok: false, output: "用户拒绝该输入操作。" };
 
     checkPoint();
     // R-26：串行执行，且注入前保存原剪贴板、粘贴后恢复，避免无提示覆盖用户剪贴板。
     // 仍在同一个 PowerShell 脚本内完成保存/粘贴/恢复，把剪贴板被占用的窗口期压到最小。
     return this.enqueueType(async () => {
+      if (verifyTarget && !(await verifyTarget())) return { ok: false, output: "前台窗口已变化，输入已中止。" };
+      const revoked = this.ensureAuthorized("keyboard-control");
+      if (revoked) return { ok: false, output: revoked };
       // 排队等待期间可能触发急停，进入注入前再检查一次
       checkPoint();
       // 用剪贴板 + Ctrl+V 实现，避免特殊字符转义问题
@@ -413,7 +419,7 @@ try {
     if ($null -ne $prev) { $prevKind = 'text' }
   }
 } catch { $prevKind = 'none' }
-Set-Clipboard -Value '${escaped}'
+Set-Clipboard -Value '${escaped}' -ErrorAction Stop
 Start-Sleep -Milliseconds 120
 [K]::keybd_event(0x11,0,0,0)   # Ctrl down
 [K]::keybd_event(0x56,0,0,0)   # V
@@ -433,18 +439,18 @@ elseif ($prevKind -eq 'image') { Write-Output 'JARVIS_CLIPBOARD_IMAGE_LOST' }
         safetyManager.audit("desktop_type_clipboard_lost", { kind: "image", length: text.length });
       }
       const fg = await this.foregroundView();
-      safetyManager.audit("desktop_type", { length: text.length, preview: text.slice(0, 60), foregroundWindow: fg });
+      safetyManager.audit("desktop_type", { length: text.length, foregroundWindow: fg });
       logger.info(`[Desktop] 已输入 ${text.length} 个字符`);
-      return `已输入文本（${text.length} 字符）`;
+      return { ok: true, output: `已输入文本（${text.length} 字符）` };
     });
   }
 
   /** 发送组合键，如 "ctrl+c"、"alt+f4"、"enter" */
-  async pressKeys(combo: string): Promise<string> {
+  async pressKeys(combo: string, verifyTarget?: () => Promise<boolean>): Promise<DesktopActionResult> {
     const auth = this.ensureAuthorized("keyboard-control");
-    if (auth) return auth;
+    if (auth) return { ok: false, output: auth };
     const confirmed = await this.confirm("desktop_control", `按键 ${combo}`, `向当前前台窗口发送按键组合：${combo}`);
-    if (!confirmed) return "用户拒绝该按键操作。";
+    if (!confirmed) return { ok: false, output: "用户拒绝该按键操作。" };
 
     const map: Record<string, number> = {
       ctrl: 0x11, alt: 0x12, shift: 0x10, win: 0x5b,
@@ -460,10 +466,13 @@ elseif ($prevKind -eq 'image') { Write-Output 'JARVIS_CLIPBOARD_IMAGE_LOST' }
     const codes: number[] = [];
     for (const p of parts) {
       const code = map[p];
-      if (code === undefined) return `不支持的按键：${p}`;
+      if (code === undefined) return { ok: false, output: `不支持的按键：${p}` };
       codes.push(code);
     }
-    if (!codes.length) return "按键组合为空";
+    if (!codes.length) return { ok: false, output: "按键组合为空" };
+    if (verifyTarget && !(await verifyTarget())) return { ok: false, output: "前台窗口已变化，按键已中止。" };
+    const revoked = this.ensureAuthorized("keyboard-control");
+    if (revoked) return { ok: false, output: revoked };
 
     checkPoint();
     const down = codes.map((c) => `[K]::keybd_event(${c},0,0,0)`).join("\n");
@@ -484,7 +493,7 @@ ${up}
 `);
     const fg = await this.foregroundView();
     safetyManager.audit("desktop_keys", { combo, foregroundWindow: fg });
-    return `已发送按键 ${combo}`;
+    return { ok: true, output: `已发送按键 ${combo}` };
   }
 
   /* ---------------- 内部 ---------------- */

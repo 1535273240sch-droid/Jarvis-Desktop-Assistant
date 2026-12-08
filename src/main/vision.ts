@@ -32,6 +32,7 @@ import type { VisionResult } from "../common/types";
  */
 
 export interface ActiveWindowInfo {
+  hwnd: number;
   title: string;
   processName: string;
   bounds: { x: number; y: number; width: number; height: number } | null;
@@ -45,8 +46,6 @@ export interface CaptureMeta {
   width: number;
   height: number;
   displayId: string;
-  /** 非空表示未能按预期截取（例如窗口匹配失败退回整屏），需要告知模型与用户 */
-  fallbackReason?: string;
 }
 
 function runPowerShell(script: string, timeoutMs = 15_000): Promise<string> {
@@ -101,120 +100,54 @@ class VisionManager {
       throw new Error("屏幕录制能力尚未授权或已被撤回，请在面板「设置 → 能力授权」中开启后重试。");
     }
 
-    if (target === "active_window") {
-      const win = await this.getActiveWindow();
-      if (win?.bounds && win.bounds.width > 0 && win.bounds.height > 0) {
-        // 窗口矩形是物理像素（PowerShell 取的是屏幕坐标；Electron 主进程
-        // 为 per-monitor DPI aware 时与桌面Capturer 的物理像素一致）
-        const w = Math.round(win.bounds.width);
-        const h = Math.round(win.bounds.height);
-        const sources = await desktopCapturer.getSources({
-          types: ["window"],
-          thumbnailSize: { width: w, height: h },
-        });
-        // 标题匹配：先精确、再前缀，最后双向包含（标题可能被截断或带后缀）
-        const norm = (s: string) => (s || "").replace(/\s+/g, " ").trim();
-        const target0 = norm(win.title);
-        let hit = sources.find((s) => norm(s.name) === target0);
-        if (!hit && target0.length >= 4) {
-          const head = target0.slice(0, 24);
-          hit = sources.find((s) => norm(s.name).startsWith(head));
-        }
-        if (!hit && target0.length >= 4) {
-          hit = sources.find((s) => {
-            const n = norm(s.name);
-            return n.length >= 4 && (n.includes(target0) || target0.includes(n));
-          });
-        }
-        if (hit && !hit.thumbnail.isEmpty()) {
-          const size = hit.thumbnail.getSize();
-          logger.info(`[Vision] 活动窗口原图 ${size.width}x${size.height}（窗口 ${w}x${h}）`);
-          safetyManager.audit("screenshot", { target: "active_window", title: win.title, size });
-          return {
-            png: hit.thumbnail.toPNG(),
-            region: win.bounds,
-            width: size.width,
-            height: size.height,
-            displayId: this.displayOfPoint(win.bounds),
-          };
-        }
-        // 匹配失败时不要静默退回整屏：整屏会让模型看到一堆无关内容，
-        // 用户体感就是「一直在看，却不知道在看什么」。改为明确告知。
-        logger.warn(
-          `[Vision] 未能匹配到窗口捕获源：title="${win.title}"，可用源=${sources.length} 个` +
-            `（前几个：${sources.slice(0, 5).map((s) => norm(s.name).slice(0, 20)).join(" / ") || "无"}）`
-        );
-        safetyManager.audit("screenshot_window_match_failed", {
-          title: win.title,
-          processName: win.processName,
-          sourceCount: sources.length,
-        });
-        const fallback = await this.captureEntireScreen();
-        return { ...fallback, fallbackReason: `未匹配到窗口「${win.title}」，已改为整屏截图` } as CaptureMeta;
-      }
-    }
+    if (target === "entire_screen") return this.captureEntireScreen();
+    if (target !== "active_window") throw new Error("无效的截图范围。");
 
-    if (target === "active_window") {
-      logger.warn("[Vision] 未识别到活动窗口，回退整屏截图");
+    const win = await this.getActiveWindow();
+    if (!win?.hwnd || !win.bounds || win.bounds.width <= 0 || win.bounds.height <= 0) {
+      throw new Error("找不到可截取的活动窗口。可显式选择整屏截图。");
     }
-    return this.captureEntireScreen();
+    const ratio = Math.min(1, 1920 / Math.max(win.bounds.width, win.bounds.height));
+    const sources = await desktopCapturer.getSources({
+      types: ["window"],
+      thumbnailSize: {
+        width: Math.max(1, Math.round(win.bounds.width * ratio)),
+        height: Math.max(1, Math.round(win.bounds.height * ratio)),
+      },
+    });
+    const hit = sources.find((source) => source.id.startsWith(`window:${win.hwnd}:`));
+    if (!hit || hit.thumbnail.isEmpty()) {
+      throw new Error("未能截取指定活动窗口。可显式选择整屏截图。");
+    }
+    const size = hit.thumbnail.getSize();
+    return {
+      png: hit.thumbnail.toPNG(), region: win.bounds, ...size,
+      displayId: this.displayOfPoint(win.bounds),
+    };
   }
 
-  /** 整屏截图（按主显示器物理像素请求，限制最大边长控制体积） */
+  /** 截取主显示器，图源与坐标区域必须对应同一块屏幕。 */
   private async captureEntireScreen(): Promise<CaptureMeta> {
-    // 整屏：按主显示器物理像素请求
-    let thumbSize = { width: 1920, height: 1080 };
-    let region = { x: 0, y: 0, width: 1920, height: 1080 };
-    let displayId = "0";
-    try {
-      const display = screen.getPrimaryDisplay();
-      const scale = display.scaleFactor || 1;
-      thumbSize = {
-        width: Math.round(display.size.width * scale),
-        height: Math.round(display.size.height * scale),
-      };
-      region = { x: Math.round(display.bounds.x * scale), y: Math.round(display.bounds.y * scale), ...thumbSize };
-      displayId = String(display.id);
-      // 限制最大边长，控制图片体积（降低延迟与费用）
-      const maxEdge = 1920;
-      const ratio = Math.min(1, maxEdge / Math.max(thumbSize.width, thumbSize.height));
-      thumbSize = { width: Math.round(thumbSize.width * ratio), height: Math.round(thumbSize.height * ratio) };
-    } catch {
-      /* 使用默认值 */
-    }
-
-    const sources = await desktopCapturer.getSources({ types: ["screen"], thumbnailSize: thumbSize });
-    // 图源必须与 region 对应：此前取 sources[0]，多显示器下可能拿到别的屏，
-    // 导致 region 与实际画面不一致、坐标换算整体偏移。
-    const wantedPrefix = `screen:${displayId}:`;
-    const matching = sources.find((s) => s.id.startsWith(wantedPrefix));
-    const scr = matching ?? sources.find((s) => s.id.startsWith(`screen:${displayId}`)) ?? sources[0];
-    if (!scr) throw new Error("未获取到屏幕捕获源");
-    if (!matching) {
-      logger.warn(
-        `[Vision] 未找到与主显示器(id=${displayId})对应的捕获源，已退回 ${scr.id}；` +
-          `region 与画面可能不一致，坐标换算结果需谨慎使用`
-      );
-    } else {
-      // 命中时用该源的物理尺寸校正 region，保证 图像像素 ↔ 屏幕物理像素 一一对应
-      const size = scr.thumbnail.getSize();
-      if (size.width > 0 && size.height > 0) {
-        const scaleX = region.width / size.width;
-        const scaleY = region.height / size.height;
-        if (Math.abs(scaleX - scaleY) > 0.02 || scaleX < 1) {
-          // 缩略图被压缩：region 不变（它描述的是屏幕区域），仅在日志中留痕
-          logger.info(`[Vision] 整屏缩略图 ${size.width}x${size.height}，屏幕区域 ${region.width}x${region.height}（含缩放）`);
-        }
-      }
-    }
-    safetyManager.audit("screenshot", { target: "entire_screen", size: thumbSize, sourceId: scr.id });
-    return {
-      png: scr.thumbnail.toPNG(),
-      region,
-      width: thumbSize.width,
-      height: thumbSize.height,
-      displayId,
+    const display = screen.getPrimaryDisplay();
+    const origin = screen.dipToScreenPoint({ x: display.bounds.x, y: display.bounds.y });
+    const region = {
+      ...origin,
+      width: Math.round(display.bounds.width * display.scaleFactor),
+      height: Math.round(display.bounds.height * display.scaleFactor),
     };
+    const ratio = Math.min(1, 1920 / Math.max(region.width, region.height));
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: {
+        width: Math.max(1, Math.round(region.width * ratio)),
+        height: Math.max(1, Math.round(region.height * ratio)),
+      },
+    });
+    const source = sources.find((item) => item.display_id === String(display.id));
+    if (!source || source.thumbnail.isEmpty()) throw new Error("无法匹配主显示器的捕获源。");
+    const size = source.thumbnail.getSize();
+    safetyManager.audit("screenshot", { target: "entire_screen", size, displayId: String(display.id) });
+    return { png: source.thumbnail.toPNG(), region, ...size, displayId: String(display.id) };
   }
 
   /** 窗口中心点落在哪块显示器 */
@@ -247,11 +180,13 @@ using System.Runtime.InteropServices;
 using System.Text;
 public class W {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder t, int c);
   [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   public static string Run() {
+    try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) {}
     IntPtr h = GetForegroundWindow();
     StringBuilder sb = new StringBuilder(512);
     GetWindowTextW(h, sb, sb.Capacity);
@@ -259,7 +194,7 @@ public class W {
     RECT r; GetWindowRect(h, out r);
     string pname = "";
     try { pname = System.Diagnostics.Process.GetProcessById(pid).ProcessName; } catch {}
-    return sb.ToString() + "|" + pname + "|" + r.L + "," + r.T + "," + (r.R-r.L) + "," + (r.B-r.T);
+    return h.ToInt64() + "|" + pname + "|" + r.L + "," + r.T + "," + (r.R-r.L) + "," + (r.B-r.T) + "|" + sb.ToString();
   }
 }
 "@
@@ -267,14 +202,16 @@ public class W {
 `;
     try {
       const out = await runPowerShell(ps);
-      const [title = "", processName = "", rect = ""] = out.split("|");
+      const [handle, processName = "", rect = "", ...titleParts] = out.split("|");
+      const hwnd = Number(handle);
+      if (!Number.isSafeInteger(hwnd) || !hwnd) return null;
+      const title = titleParts.join("|");
       const nums = rect.split(",").map((n) => Number.parseInt(n, 10));
       const bounds =
         nums.length === 4 && nums.every((n) => Number.isFinite(n))
           ? { x: nums[0], y: nums[1], width: nums[2], height: nums[3] }
           : null;
-      logger.info(`[Vision] 活动窗口: "${title}" (${processName})`);
-      return { title, processName, bounds };
+      return { hwnd, title, processName, bounds };
     } catch (e) {
       logger.warn("[Vision] 获取活动窗口失败:", (e as Error).message);
       return null;
@@ -373,7 +310,7 @@ public class W {
       }
 
       logger.info(`[Vision] 视觉理解成功，正文 ${analysis.length} 字`);
-      safetyManager.audit("vision_call", { ok: true, promptPreview: prompt.slice(0, 120) });
+      safetyManager.audit("vision_call", { ok: true, promptLength: prompt.length });
       return {
         success: true,
         analysisText: analysis,
@@ -404,17 +341,11 @@ public class W {
       return { success: false, analysisText: "", errorMessage: `截图失败：${(e as Error).message}` };
     }
 
+    if (!isAuthorized("screen-capture")) return { success: false, analysisText: "", errorMessage: "屏幕录制授权已撤回。" };
     const r = await this.understand(prompt, meta.png, { width: meta.width, height: meta.height });
     if (r.success) {
       r.region = meta.region;
       r.imageSize = { width: meta.width, height: meta.height };
-      // 截图范围与预期不符时，必须把这件事写进返回文本交给模型。
-      // 否则模型拿到一张"并非目标窗口"的整屏图，会给出与用户问题无关的描述，
-      // 用户体感就是「它一直在看，却不知道在看什么」。
-      if (meta.fallbackReason) {
-        r.analysisText = `【注意】${meta.fallbackReason}。以下描述基于整屏画面，可能包含与问题无关的窗口，请据此判断。\n\n${r.analysisText}`;
-        logger.warn(`[Vision] ${meta.fallbackReason}`);
-      }
       // 解析模型给出的定位（图像像素空间）
       const t = parseVisionTarget(r.analysisText, meta.width, meta.height);
       if (t) {

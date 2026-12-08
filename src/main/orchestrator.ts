@@ -2,6 +2,7 @@ import { BrowserWindow } from "electron";
 import { execFile } from "node:child_process";
 import * as path from "node:path";
 import { logger } from "./logger";
+import { desktopDriver } from "./desktop-driver";
 import { appCatalog } from "./app-catalog";
 import { stateMachine } from "./state";
 import { sessionStore } from "./session-store";
@@ -18,7 +19,7 @@ import { memoryStore } from "./memory";
 import { musicStudio } from "./music";
 import { taskRunner } from "./task-runner";
 import { taskArtifacts } from "./task-artifacts";
-import { onEmergencyStopInterrupt, trigger as triggerEmergencyStop } from "./emergency-stop";
+import { checkPoint, isStopped, onEmergencyStopInterrupt, trigger as triggerEmergencyStop } from "./emergency-stop";
 import { isAuthorized } from "./authorization";
 import { briefing } from "./briefing-runtime";
 import { toToolOutput } from "./briefing";
@@ -292,24 +293,6 @@ const BUILTIN_TOOLS = [
   {
     type: "function",
     function: {
-      name: "respond_task_confirm",
-      description:
-        "代表用户答复任务面板里的待确认项（仅当用户已明确口头/文字批准或拒绝时才可调用；不要代替用户做判断）。" +
-        "注意：微信草稿的「确认」只是保存草稿，发送永远由用户在微信中手动完成。",
-      parameters: {
-        type: "object",
-        properties: {
-          taskId: { type: "string", description: "任务 ID" },
-          requestId: { type: "string", description: "待确认项的 requestId（来自 get_task_status 的 confirm 字段）" },
-          approve: { type: "boolean", description: "用户是否批准" },
-        },
-        required: ["taskId", "requestId", "approve"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
       name: "sing_song",
       description:
         "生成一首歌并立即在 Jarvis 中播放。用户说「想听歌」「唱首歌」「给我唱一首」「来点音乐」「生成一首歌」等时**必须**用这个工具，" +
@@ -453,6 +436,7 @@ const STOP_INTENT_RE = /(停止|停下|中断|取消|别做了|不要了|急停|
 class Orchestrator {
   private panelGetter: (() => BrowserWindow | null) | null = null;
   private started = false;
+  private sessionGeneration = 0;
   /** 正在执行的工具调用（用于状态机与面板展示） */
   private activeToolCalls = new Map<string, ToolCallView>();
 
@@ -467,6 +451,8 @@ class Orchestrator {
       orbController.setState(to).catch((e) => logger.warn("[Orchestrator] 同步球体状态失败:", e));
       this.broadcast(IPC.STATE_CHANGED, { state: to, from, reason });
     });
+
+    realtimeClient.on("sessionCreated", () => this.pushToolsToModel());
 
     // —— 实时客户端事件 -> 状态机 / 面板 ——
     realtimeClient.on("speechStarted", () => {
@@ -498,7 +484,7 @@ class Orchestrator {
     realtimeClient.on("bargeIn", (partial: string) => {
       const heard = String(partial || "").trim();
       const cur = stateMachine.getState();
-      logger.info(`[Orchestrator] 用户打断开始（当前态=${cur}）${heard ? `，已识别："${heard}"` : ""}`);
+      logger.info(`[Orchestrator] 用户打断开始（当前态=${cur}）`);
 
       /**
        * 修复：执行中不因 VAD 误判而中断任务。
@@ -524,7 +510,7 @@ class Orchestrator {
         if (heard && STOP_INTENT_RE.test(heard)) {
           if (heard) this.broadcast(IPC.CHAT_MESSAGE, { userTranscriptPartial: heard });
           this.broadcast(IPC.CHAT_MESSAGE, { systemNotice: "🛑 收到停止指令，正在中断当前任务。" });
-          logger.warn(`[Orchestrator] 执行中识别到停止意图："${heard}"，触发急停打断`);
+          logger.warn("[Orchestrator] 执行中识别到停止意图，触发急停打断");
           triggerEmergencyStop(`语音停止意图：${heard}`);
           return;
         }
@@ -569,7 +555,7 @@ class Orchestrator {
     });
 
     realtimeClient.on("userTranscript", (text: string) => {
-      logger.info(`[Orchestrator] 用户: ${text}`);
+      logger.info(`[Orchestrator] 用户转写完成（${text.length} 字符）`);
     });
 
     realtimeClient.on("thinking", (delta: string, done: boolean) => {
@@ -670,9 +656,7 @@ class Orchestrator {
     // 此前只在 MCP 就绪时才下发，MCP 失败时仅更新了界面列表却没把工具定义
     // 告诉模型 —— 模型手里零工具，只能嘴上答应「好的我来做」而不会真的执行，
     // 表现为「调 5 次只有 1 次做对」（MCP 偶尔起来那次才成功）。
-    realtimeClient.once("sessionCreated", () => {
-      this.pushToolsToModel();
-    });
+    if (!this.started) this.sessionGeneration += 1;
 
     // 会话建立前刷新本机程序清单，供 instructions 注入
     realtimeClient.refreshEnvPrompt().catch((e) => logger.warn("[Orchestrator] 刷新本机程序清单失败:", e));
@@ -711,6 +695,7 @@ class Orchestrator {
   }
 
   stopSession(): void {
+    this.sessionGeneration += 1;
     // 顺序很重要：先让渲染进程立刻静音并停掉麦克风采集，
     // 再断服务端连接，最后收敛状态。否则已排入播放队列的音频会继续响。
     this.broadcast(IPC.AUDIO_FLUSH, {});
@@ -727,6 +712,7 @@ class Orchestrator {
    * 这里显式清空，确保"退出了就不该再说话"。
    */
   shutdown(): void {
+    this.sessionGeneration += 1;
     try {
       this.broadcast(IPC.AUDIO_FLUSH, {});
       this.broadcast(IPC.AUDIO_STATE, { capture: false, playback: false });
@@ -766,11 +752,15 @@ class Orchestrator {
     try {
       args = argsJson ? JSON.parse(argsJson) : {};
     } catch {
-      logger.warn(`[Orchestrator] 工具参数解析失败: ${argsJson.slice(0, 200)}`);
+      logger.warn("[Orchestrator] 工具参数解析失败");
       args = {};
     }
 
-    logger.info(`[Orchestrator] 执行工具 ${name} 参数=${JSON.stringify(args).slice(0, 300)}`);
+    if (isStopped()) {
+      realtimeClient.sendToolResult(callId, "全局急停生效中，工具未执行。");
+      return;
+    }
+    logger.info(`[Orchestrator] 执行工具 ${name}`);
 
     // 长任务不再被固定 60s 掐断：执行态看门狗取用户配置（默认 10 分钟）
     stateMachine.setExecutingTimeout(configManager.get().toolWatchdogMs);
@@ -838,9 +828,8 @@ class Orchestrator {
       ok = false;
       output = `工具执行异常：${(e as Error).message}`;
       view.status = "failed";
-      logger.errorCategorized("tool_execution", "Orchestrator", `工具 ${name} 执行异常：${(e as Error).message}`, {
+      logger.errorCategorized("tool_execution", "Orchestrator", `工具 ${name} 执行异常`, {
         tool: name,
-        context: { args: JSON.stringify(args).slice(0, 500) },
       });
     } finally {
       clearInterval(heartbeat);
@@ -848,10 +837,10 @@ class Orchestrator {
 
     // 工具失败时也归类记录：这是"指令没做到"最直接的证据来源
     if (!ok && view.status !== "rejected") {
-      logger.errorCategorized("tool_execution", "Orchestrator", `工具 ${name} 未成功：${output.slice(0, 300)}`, {
+      logger.errorCategorized("tool_execution", "Orchestrator", `工具 ${name} 未成功`, {
         tool: name,
         handled: true,
-        context: { args: JSON.stringify(args).slice(0, 400), durationMs: Date.now() - started },
+        context: { durationMs: Date.now() - started },
       });
     }
 
@@ -1031,36 +1020,29 @@ class Orchestrator {
         if (!Number.isFinite(x) || !Number.isFinite(y)) {
           return { ok: false, output: "点击坐标无效，需要提供数字型的 x 与 y。" };
         }
-        const msg = await desktopController.click(x, y, button, label);
-        return { ok: !msg.includes("拒绝"), output: msg };
+        return desktopController.click(x, y, button, label);
       }
 
       case "type_text": {
         const text = String(args.text || "");
         if (!text) return { ok: false, output: "没有要输入的文本。" };
-        const submit = args.submit === true;
-        const msg = await desktopController.typeText(text);
-        if (msg.includes("拒绝")) return { ok: false, output: msg };
-        // 用户要求「输入后搜索/发送」时必须真的按回车，否则输入留在框里没生效 ——
-        // 这正是实测中「让它输入文字并搜索，结果没反应」的原因。
-        if (submit) {
-          const keyMsg = await desktopController.pressKeys("enter");
-          return {
-            ok: !keyMsg.includes("拒绝"),
-            output: `${msg}；已按回车提交。请用一句话简短确认结果，不要复述过程。`,
-          };
-        }
-        return { ok: true, output: msg };
+        const target = await desktopDriver.foregroundWindow();
+        if (!target) return { ok: false, output: "无法核验前台窗口。" };
+        const verifyTarget = () => desktopDriver.verifyWindow(target, true, configManager.get().confirmHighRisk);
+        const typed = await desktopController.typeText(text, verifyTarget);
+        if (!typed.ok || args.submit !== true) return typed;
+        return desktopController.pressKeys("enter", verifyTarget);
       }
 
       case "press_keys": {
         const combo = String(args.combo || "");
         if (!combo) return { ok: false, output: "没有指定按键。" };
-        const msg = await desktopController.pressKeys(combo);
-        return { ok: !msg.includes("拒绝"), output: msg };
+        return desktopController.pressKeys(combo);
       }
 
       case "close_current_window": {
+        const target = await desktopDriver.foregroundWindow();
+        if (!target) return { ok: false, output: "无法核验前台窗口。" };
         const win = await visionManager.getActiveWindow();
         if (!win) return { ok: false, output: "当前没有可操作的前台窗口（焦点可能在桌面）。" };
         const cfgClose = configManager.get();
@@ -1080,14 +1062,14 @@ class Orchestrator {
         } else {
           safetyManager.audit("auto_approved", { action: "close_current_window", title: win.title });
         }
-        const msg = await desktopController.pressKeys("alt+f4");
+        const result = await desktopController.pressKeys("alt+f4", () => desktopDriver.verifyWindow(target, true, cfgClose.confirmHighRisk));
         safetyManager.audit("close_current_window", {
           title: win.title,
           processName: win.processName,
           confirmed: approvalPath === "user_confirmed",
           approvalPath,
         });
-        return { ok: !msg.includes("拒绝"), output: `已请求关闭窗口「${win.title}」：${msg}` };
+        return result;
       }
 
       case "get_current_time": {
@@ -1265,7 +1247,7 @@ class Orchestrator {
           if (!text) return { ok: false, output: "该页面没有可提取的文本内容（可能是纯前端渲染或需要登录）。" };
           const CAP = 12000;
           const clipped = text.length > CAP ? text.slice(0, CAP) + "…（内容过长已截断）" : text;
-          safetyManager.audit("web_tool_call", { tool: "web_fetch", url: parsed.toString(), chars: text.length });
+          safetyManager.audit("web_tool_call", { tool: "web_fetch", chars: text.length });
           return { ok: true, output: `来源：${raw.finalUrl}\n\n${clipped}` };
         } catch (e) {
           return { ok: false, output: `抓取网页失败：${(e as Error).message}` };
@@ -1367,22 +1349,6 @@ class Orchestrator {
         };
       }
 
-      case "respond_task_confirm": {
-        const taskId = String(args.taskId || "");
-        const requestId = String(args.requestId || "");
-        const t = taskRunner.get(taskId);
-        if (!t || !t.confirm || t.confirm.requestId !== requestId) {
-          return { ok: false, output: "待确认项不存在或已过期。" };
-        }
-        if (t.confirm.kind === "draft_review" && args.approve === true && !isAuthorized("external-send")) {
-          return { ok: false, output: "「对外发送」能力未授权，无法批准草稿流程。请用户在面板中开启授权后重试。" };
-        }
-        const r = taskRunner.respondConfirm(taskId, requestId, args.approve === true);
-        return r.ok
-          ? { ok: true, output: `已${args.approve ? "批准" : "拒绝"}该确认项。` }
-          : { ok: false, output: r.reason || "答复失败。" };
-      }
-
       case "sing_song": {
         if (configManager.get().musicEnabled === false) {
           return {
@@ -1403,6 +1369,7 @@ class Orchestrator {
         if (musicStudio.isRunning()) {
           return { ok: true, output: "已经有一首歌正在创作中，请告诉用户稍等，不要重复提交。" };
         }
+        const generation = this.sessionGeneration;
         void musicStudio
           .createSong({
             caption,
@@ -1411,6 +1378,7 @@ class Orchestrator {
             onProgress: (msg) => this.notifySystem(`🎵 ${msg}`),
           })
           .then((song) => {
+            if (generation !== this.sessionGeneration || isStopped()) return;
             if (!song.ok || !song.audioBase64) {
               this.notifySystem(`❌ 歌曲生成失败：${song.reason || "未知原因"}`);
               return;
@@ -1424,7 +1392,9 @@ class Orchestrator {
                 (song.filePath ? `\n文件：${song.filePath}` : "")
             );
           })
-          .catch((e) => this.notifySystem(`❌ 歌曲生成异常：${(e as Error)?.message || e}`));
+          .catch(() => {
+            if (generation === this.sessionGeneration && !isStopped()) this.notifySystem("❌ 歌曲生成异常");
+          });
 
         return {
           ok: true,
@@ -1463,6 +1433,7 @@ class Orchestrator {
     });
 
     try {
+      checkPoint();
       const out = await this.ps(script, 20000);
       if (/ok/.test(out)) return { ok: true };
       return { ok: false, error: out.slice(0, 200) || "无输出" };
@@ -1544,6 +1515,7 @@ class Orchestrator {
 
     // 兜底：交给系统默认程序关联
     try {
+      checkPoint();
       await this.ps(`Start-Process '${esc(url)}' -ErrorAction Stop; 'ok'`, 15000);
       safetyManager.audit("open_url", { url, browser: "system-default", ok: true });
       return { ok: true, output: `已用系统默认程序${label}。请用一句话简短确认。` };

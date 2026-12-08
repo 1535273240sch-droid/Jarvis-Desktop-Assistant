@@ -33,12 +33,15 @@ jobs:
         run: corepack enable && corepack prepare pnpm@11.19.0 --activate
 
       - name: Install main dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "1"
         run: npm ci
 
       - name: Install vendor/orb dependencies (pnpm)
         run: |
           cd vendor/orb
-          pnpm install --no-frozen-lockfile
+          pnpm install --frozen-lockfile
+          pnpm run build
 
       # 放在依赖安装之后：下面要用仓库自带的 semver 做合法性自检，
       # 若放在 npm ci 之前会因模块不存在而失败。
@@ -129,6 +132,9 @@ jobs:
           CSC_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
         run: npm run dist -- --publish never
 
+      - name: Verify the packaged app and built-in MCP
+        run: node scripts/run.mjs verify-app-e2e release/win-unpacked/Jarvis.exe
+
       - name: Verify update metadata matches stamped version
         shell: bash
         run: |
@@ -173,7 +179,7 @@ jobs:
   # PR 场景下整个 job 被跳过，既不发布 Release，也不触碰签名密钥。
   release:
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -189,6 +195,8 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           tag_name: v${{ needs.build.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
           name: "Jarvis v${{ needs.build.outputs.version }}"
           body_path: release-body.md
           files: |

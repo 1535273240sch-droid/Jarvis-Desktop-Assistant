@@ -17,13 +17,15 @@ try {
       server.ssrLoadModule("/src/shader-source.ts"),
       server.ssrLoadModule("/src/orb-states.ts"),
     ]);
-  const [wgsl, metal, particlePreview, rendererSource, appSource] = await Promise.all([
+  const [wgslSource, metalSource, particlePreview, rendererSource, appSource] = await Promise.all([
     readFile(new URL("../effect.wgsl", import.meta.url), "utf8"),
     readFile(new URL("../effect.metal", import.meta.url), "utf8"),
     readFile(new URL("../src/assets/presets/particleRibbon.png", import.meta.url)),
     readFile(new URL("../src/orb-renderer.ts", import.meta.url), "utf8"),
     readFile(new URL("../src/App.tsx", import.meta.url), "utf8"),
   ]);
+  const wgsl = wgslSource.replaceAll("\r\n", "\n");
+  const metal = metalSource.replaceAll("\r\n", "\n");
   const styles = await readFile(new URL("../src/styles.css", import.meta.url), "utf8");
 
   const sceneScaleMatch = styles.match(
@@ -448,7 +450,7 @@ try {
 
     const webShaderMatch = webCode.match(/^    const shaderSource = (.+);$/m);
     assert.ok(webShaderMatch, `${style}: Web shader 源码缺失`);
-    assert.equal(JSON.parse(webShaderMatch[1]), shaderModule.orbShaderSource);
+    assert.equal(JSON.parse(webShaderMatch[1]).replaceAll("\r\n", "\n"), shaderModule.orbShaderSource.replaceAll("\r\n", "\n"));
     const webScriptMatch = webCode.match(/<script type="module">([\s\S]*?)<\/script>/);
     assert.ok(webScriptMatch, `${style}: Web 运行脚本缺失`);
     assert.doesNotThrow(() => new Function(webScriptMatch[1]), `${style}: Web 运行脚本语法错误`);
@@ -457,7 +459,7 @@ try {
       /private let orbMetalSource = #"""\n([\s\S]*?)\n"""#/,
     );
     assert.ok(swiftMetalMatch, `${style}: Swift Metal 源码缺失`);
-    assert.equal(swiftMetalMatch[1], metal, `${style}: Swift Metal 源码失真`);
+    assert.equal(swiftMetalMatch[1].replaceAll("\r\n", "\n"), metal, `${style}: Swift Metal 源码失真`);
     assert.match(swiftCode, /view\.isOpaque = false/, `${style}: Swift iOS 透明视图配置缺失`);
     assert.match(swiftCode, /view\.layer\?\.isOpaque = false/, `${style}: Swift macOS 透明图层配置缺失`);
     assert.match(swiftCode, /alpha: 0/, `${style}: Swift 透明清屏配置缺失`);

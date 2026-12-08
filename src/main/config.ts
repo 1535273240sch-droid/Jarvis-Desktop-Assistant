@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { app } from "electron";
+import { app, safeStorage } from "electron";
 import { logger } from "./logger";
 import type { JarvisConfig } from "../common/types";
 
@@ -93,7 +93,7 @@ export const DEFAULT_INSTRUCTIONS = [
   "   - 「打开我的 Agent，让它分析这个仓库/做规划」→ kind=coding_agent（repoUrl 必须是完整 URL；没说清就先问用户）；",
   "   - 「给某人发文字/图片」→ kind=wechat_draft（生成草稿；发送永远由用户在微信里手动完成，Jarvis 不会自动发送）。",
   "9. 任务进度用 get_task_status 查询；完整结果用 read_task_result 分页读取，不要凭记忆复述没读过的内容。",
-  "10. 任务面板里的待确认项，只有用户明确表态后才能用 respond_task_confirm 答复；用户没表态就向用户转述待确认内容。",
+  "10. 任务需要人工核对时，请提醒用户在任务面板查看并操作。",
   "",
   "【信息简报】",
   "11. 用户问新闻、热门项目等资讯时，用 get_briefing；返回的【播报稿】按稿口语播报，不要补充稿外的事实，播报完问一句要不要打开其中某条。",
@@ -268,7 +268,7 @@ export function restoreServerSecrets(newServers: unknown, oldServers: unknown): 
     }
     if (Array.isArray(out.args) && Array.isArray(old.args)) {
       out.args = (out.args as unknown[]).map((a, i) =>
-        a === SECRET_SENTINEL && typeof old.args[i] === "string" && old.args[i] !== SECRET_SENTINEL ? old.args[i] : a
+        typeof old.args[i] === "string" && (a === SECRET_SENTINEL || (typeof a === "string" && a.endsWith(`=${SECRET_SENTINEL}`) && old.args[i].startsWith(a.slice(0, -SECRET_SENTINEL.length)))) ? old.args[i] : a
       );
     }
     return out;
@@ -278,6 +278,8 @@ export function restoreServerSecrets(newServers: unknown, oldServers: unknown): 
 class ConfigManager {
   private filePath: string;
   private config: JarvisConfig;
+  private protectedSecrets?: string;
+  private migrateOnReady = false;
 
   constructor() {
     let dir: string;
@@ -308,12 +310,10 @@ class ConfigManager {
       logger.warn("config.json 读取失败，使用默认配置:", e);
     }
 
-    const envKey = process.env.STEPFUN_API_KEY || "";
-    const merged: JarvisConfig = {
-      ...DEFAULT_CONFIG,
-      ...stored,
-      apiKey: envKey || stored.apiKey || "",
-    };
+    const { protectedSecrets, ...settings } = stored as Partial<JarvisConfig> & { protectedSecrets?: string };
+    this.protectedSecrets = protectedSecrets;
+    const merged: JarvisConfig = { ...DEFAULT_CONFIG, ...settings };
+    if (merged.instructions === LEGACY_DEFAULT_INSTRUCTIONS_V3) merged.instructions = DEFAULT_INSTRUCTIONS;
 
     // 配置版本迁移：旧版本（无 configVersion 字段）默认开启逐次人工确认，
     // 会覆盖新的「全自动」默认值，表现为"明明设了全自动还弹窗/被拒"。
@@ -368,7 +368,7 @@ class ConfigManager {
     }
 
     // 白名单目录做一次规范化与存在性过滤
-    let allowed = (merged.allowedDirectories || [])
+    let allowed = (Array.isArray(merged.allowedDirectories) ? merged.allowedDirectories : [])
       .map((d) => {
         try {
           return path.resolve(d);
@@ -378,27 +378,46 @@ class ConfigManager {
       })
       .filter((d) => d && fs.existsSync(d));
 
-    if (!allowed.length) {
-      allowed = getDefaultAllowedDirs();
-    }
+    if (!Array.isArray(stored.allowedDirectories)) allowed = getDefaultAllowedDirs();
     merged.allowedDirectories = allowed;
 
-    // 迁移结果在白名单规范化之后统一落盘
-    if (migrated) {
-      try {
-        fs.writeFileSync(this.filePath, JSON.stringify(merged, null, 2), "utf-8");
-        logger.info(`[Config] 配置迁移已落盘（configVersion -> ${merged.configVersion}）`);
-      } catch (e) {
-        logger.warn("[Config] 迁移结果写盘失败（本次仍以迁移后配置运行）:", e);
-      }
-    }
-
+    this.migrateOnReady = migrated || (!this.protectedSecrets && fs.existsSync(this.filePath));
     return merged;
   }
 
-  /** 获取完整配置（内部使用，含明文 Key） */
+  /** 凭证解密在 Electron ready 后执行。进程环境只在 get() 覆盖运行时 Key。 */
+  finishInitialization(): void {
+    if (this.protectedSecrets) {
+      try {
+        const decrypted = JSON.parse(safeStorage.decryptString(Buffer.from(this.protectedSecrets, "base64")));
+        this.config = { ...this.config, ...decrypted };
+      } catch {
+        logger.warn("[Config] 无法解密本机凭证，需重新配置");
+      }
+    } else if (this.migrateOnReady) {
+      try {
+        this.persist(this.config);
+      } catch {
+        logger.warn("[Config] 未能迁移旧配置，请检查 Windows 凭据保护和文件权限");
+      }
+    }
+  }
+
+  private persist(config: JarvisConfig): void {
+    const { apiKey, visionApiKey, musicApiKey, briefApiKey, githubToken, mcpServers, ...settings } = config;
+    const credentials = { apiKey, visionApiKey, musicApiKey, briefApiKey, githubToken, mcpServers };
+    const hasCredentials = Object.values(credentials).some((value) => Array.isArray(value) ? value.length > 0 : Boolean(value));
+    if (hasCredentials && !safeStorage?.isEncryptionAvailable()) throw new Error("Windows 凭据保护不可用");
+    const protectedSecrets = hasCredentials ? safeStorage.encryptString(JSON.stringify(credentials)).toString("base64") : undefined;
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    const temp = this.filePath + ".tmp";
+    fs.writeFileSync(temp, JSON.stringify({ ...settings, protectedSecrets }, null, 2), "utf8");
+    fs.renameSync(temp, this.filePath);
+  }
+
+  /** 获取完整配置（内部使用，含运行时 Key） */
   get(): JarvisConfig {
-    return { ...this.config, allowedDirectories: [...this.config.allowedDirectories] };
+    return { ...this.config, apiKey: process.env.STEPFUN_API_KEY || this.config.apiKey, allowedDirectories: [...this.config.allowedDirectories] };
   }
 
   /** 保存部分配置 */
@@ -415,16 +434,13 @@ class ConfigManager {
       };
     }
     // 用户显式保存时，一律带上最新版本号，避免下次启动被再次迁移覆盖
-    this.config = { ...this.config, ...patch, configVersion: DEFAULT_CONFIG.configVersion };
-    this.config.allowedDirectories = (this.config.allowedDirectories || []).filter(
-      (d) => typeof d === "string" && d.trim().length > 0
-    );
-    try {
-      fs.writeFileSync(this.filePath, JSON.stringify(this.config, null, 2), "utf-8");
-      logger.info("配置已保存:", this.getMasked());
-    } catch (e) {
-      logger.error("配置保存失败:", e);
-    }
+    const next = { ...this.config, ...patch, configVersion: DEFAULT_CONFIG.configVersion };
+    next.allowedDirectories = Array.isArray(next.allowedDirectories)
+      ? next.allowedDirectories.filter((dir) => typeof dir === "string" && path.isAbsolute(dir) && fs.existsSync(dir)).map((dir) => path.resolve(dir))
+      : [];
+    this.persist(next);
+    this.config = next;
+    logger.info("配置已保存");
     return this.get();
   }
 
@@ -473,7 +489,7 @@ class ConfigManager {
   }
 
   hasApiKey(): boolean {
-    return this.config.apiKey.trim().length > 0;
+    return this.get().apiKey.trim().length > 0;
   }
 
   getConfigPath(): string {

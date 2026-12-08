@@ -1,4 +1,5 @@
 import { execFile, spawnSync, ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "./logger";
@@ -23,6 +24,8 @@ import { userDataDir } from "./user-path";
  */
 
 const UV_VERSION = "0.12.19";
+const UV_ARCHIVE_SHA256 = "6dbb02d79e419522f1c500f0adb1cddcff0cda7d59b0d66ea7f5e3b4a1b2f5f0";
+const UV_EXE_SHA256 = "f94eddb81f3addca6ef8f2361a70c3edde31adcbd1000a55fc6674306ae0b1e7";
 const UV_URLS = [
   `https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-pc-windows-msvc.zip`,
   `https://gh-proxy.com/https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-pc-windows-msvc.zip`,
@@ -85,7 +88,7 @@ async function ensureUv(log: (s: string) => void): Promise<string> {
   // 否则下载便携版到 userData/tools/uv/
   const dir = path.join(userDataDir(), "tools");
   const uvExe = path.join(dir, "uv", "uv.exe");
-  if (fs.existsSync(uvExe)) {
+  if (fs.existsSync(uvExe) && createHash("sha256").update(fs.readFileSync(uvExe)).digest("hex") === UV_EXE_SHA256) {
     log(`使用已下载的便携 uv：${uvExe}`);
     return uvExe;
   }
@@ -95,15 +98,18 @@ async function ensureUv(log: (s: string) => void): Promise<string> {
   for (const url of UV_URLS) {
     try {
       log(`下载 uv（${url.includes("gh-proxy") ? "镜像" : "官方源"}）…`);
-      const res = await fetch(url, { redirect: "follow" });
+      const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(120_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buf = Buffer.from(await res.arrayBuffer());
+      if (createHash("sha256").update(buf).digest("hex") !== UV_ARCHIVE_SHA256) throw new Error("uv 压缩包 SHA-256 不一致");
       fs.writeFileSync(zipPath, buf);
       log(`uv 下载完成（${Math.round(buf.length / 1024 / 1024)}MB），解压中…`);
       await run("powershell.exe", ["-NoProfile", "-Command",
         `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${path.join(dir, "uv").replace(/'/g, "''")}' -Force`],
         { timeoutMs: 120_000 });
-      if (!fs.existsSync(uvExe)) throw new Error("解压后未找到 uv.exe");
+      if (!fs.existsSync(uvExe) || createHash("sha256").update(fs.readFileSync(uvExe)).digest("hex") !== UV_EXE_SHA256) {
+        throw new Error("解压后的 uv.exe SHA-256 不一致");
+      }
       return uvExe;
     } catch (e) {
       lastErr = (e as Error).message;

@@ -43,7 +43,7 @@ class TaskStore {
     }
   }
 
-  saveAll(tasks: DesktopTask[]): void {
+  saveAll(tasks: DesktopTask[], requireWrite = false): void {
     try {
       const dir = path.dirname(this.filePath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -56,7 +56,8 @@ class TaskStore {
       fs.writeFileSync(tmp, JSON.stringify(trimmed, null, 2), "utf-8");
       fs.renameSync(tmp, this.filePath);
     } catch (e) {
-      logger.warn("[TaskStore] 任务持久化写入失败:", e);
+      logger.warn("[TaskStore] 任务持久化写入失败");
+      if (requireWrite) throw new Error("无法保存任务的提交状态，请检查可用磁盘空间和写入权限");
     }
   }
 
@@ -69,7 +70,10 @@ class TaskStore {
       if (active.includes(t.status)) {
         t.status = "waiting_user";
         t.progressNote = "应用重启，任务已暂停。请检查桌面状态后选择「继续」或「取消」。";
-        t.confirm = t.confirm ?? null;
+        t.confirm = null;
+        if (t.kind === "coding_agent" && t.steps[1]?.status !== "done" && !t.agentSubmission) {
+          t.agentSubmission = "pending";
+        }
         changed = true;
       }
     }

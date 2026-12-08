@@ -1,6 +1,6 @@
 {
   "name": "jarvis-desktop-assistant",
-  "version": "1.5.37",
+  "version": "1.5.39",
   "description": "Jarvis - Windows 11 桌面 AI 助手（悬浮球 + 实时语音 + 工具执行 + 屏幕视觉）",
   "main": "dist/main/index.js",
   "author": "Jarvis Team",
@@ -20,15 +20,16 @@
   "devDependencies": {
     "@types/node": "^22.13.4",
     "@types/ws": "^8.5.13",
-    "electron": "^34.2.0",
-    "electron-builder": "^25.1.8",
-    "typescript": "^5.7.3"
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "typescript": "^5.7.3",
+    "playwright-core": "1.65.2"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.0",
-    "@wonderwhy-er/desktop-commander": "^0.2.27",
-    "electron-updater": "^6.3.9",
-    "ws": "^8.18.0"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@wonderwhy-er/desktop-commander": "0.3.5",
+    "electron-updater": "6.8.11",
+    "ws": "8.23.1"
   },
   "build": {
     "appId": "com.jarvis.desktop.assistant",
@@ -70,5 +71,8 @@
         "repo": "Jarvis-Desktop-Assistant"
       }
     ]
+  },
+  "overrides": {
+    "cross-spawn": "7.1.1"
   }
 }

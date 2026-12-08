@@ -73,6 +73,7 @@ export function trigger(reason = "全局急停"): void {
   triggerCount += 1;
   logger.warn(`[EmergencyStop] 全局急停已触发（第 ${triggerCount} 次），所有自动化操作立即中断`);
   safetyManager.audit("emergency_stop", { count: triggerCount, reason });
+  safetyManager.cancelConfirmations();
   // 1) 任务队列与挂起调用（先取消，避免处理器之间又触发新动作）
   for (const fn of stopHandlers) {
     try {
