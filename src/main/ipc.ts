@@ -1,6 +1,6 @@
 import { ipcMain, BrowserWindow, shell } from "electron";
 import { logger } from "./logger";
-import { configManager } from "./config";
+import { configManager, STEPFUN_REALTIME_PRESETS } from "./config";
 import { safetyManager } from "./safety";
 import { orbController } from "./orb-control";
 import { orbSizeManager } from "./orb-size";
@@ -342,6 +342,7 @@ export function registerIpcHandlers(deps: Deps): { scheduleOrbRecovery: (reason:
     const cfg = configManager.get();
     return {
       ...masked,
+      realtimePresets: STEPFUN_REALTIME_PRESETS,
       apiKeyMasked: cfg.apiKey ? `***${cfg.apiKey.slice(-4)}` : "",
       configPath: configManager.getConfigPath(),
       auditPath: safetyManager.getAuditPath(),

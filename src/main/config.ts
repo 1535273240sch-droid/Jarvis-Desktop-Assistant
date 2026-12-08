@@ -140,12 +140,16 @@ const LEGACY_DEFAULT_INSTRUCTIONS_V3 = [
   "- 涉及删除、支付、提交等不可逆操作前，先向用户复述将要做什么。",
 ].join("\n");
 
+export const STEPFUN_REALTIME_PRESETS = {
+  usage: { realtimeBaseUrl: "wss://api.stepfun.com/v1/realtime", realtimeModel: "stepaudio-3-realtime-preview" },
+  plan: { realtimeBaseUrl: "wss://api.stepfun.com/step_plan/v1/realtime", realtimeModel: "stepaudio-2.5-realtime" },
+} as const;
+
 export const DEFAULT_CONFIG: JarvisConfig = {
   configVersion: 4,
   apiKey: "",
   // 模型 ID 必须可配置：preview 版存在下线风险，切换不应改代码
-  realtimeModel: "stepaudio-3-realtime-preview",
-  realtimeBaseUrl: "wss://api.stepfun.com/v1/realtime",
+  ...STEPFUN_REALTIME_PRESETS.usage,
   // 音色 ID：实测可用值为 cixingnansheng（磁性男声）、zhengpaiqingnian（正派青年）、wenrounvsheng（温柔女声）等。
   voice: "cixingnansheng",
   instructions: DEFAULT_INSTRUCTIONS,

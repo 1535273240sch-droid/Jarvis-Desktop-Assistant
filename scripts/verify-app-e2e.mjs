@@ -71,6 +71,20 @@ assert.ok(panelPage && orbPage, "两个应用窗口均应创建");
 await panelPage.waitForLoadState("domcontentloaded");
 assert.equal(await panelPage.evaluate(() => typeof window.jarvis?.getConfig), "function");
 
+await panelPage.evaluate(async () => {
+  document.getElementById("rtPreset").value = "plan";
+  await document.getElementById("btnSaveRtPreset").onclick();
+});
+const savedPreset = await panelPage.evaluate(async () => {
+  const { realtimeBaseUrl, realtimeModel } = await window.jarvis.getConfig();
+  return { realtimeBaseUrl, realtimeModel };
+});
+assert.deepEqual(savedPreset, {
+  realtimeBaseUrl: "wss://api.stepfun.com/step_plan/v1/realtime",
+  realtimeModel: "stepaudio-2.5-realtime",
+});
+console.log("通过：Step Plan 预设同时更新实时接口和模型");
+
 const mcp = await app.evaluate(async ({ app }, profile) => {
   const req = process.getBuiltinModule("node:module").createRequire(app.getAppPath() + "/package.json");
   const fs = req("node:fs");
@@ -319,6 +333,11 @@ fs.writeFileSync(path.join(evidenceDir, "app-e2e.log"),
 }
 } finally {
   await app?.close();
-  fs.rmSync(profile, { recursive: true, force: true });
+  try {
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });
+  } catch (error) {
+    if (!["EPERM", "EBUSY"].includes(error.code)) throw error;
+    console.warn("Windows 仍占用临时测试目录，已保留该目录供稍后清理。");
+  }
 }
 process.exitCode = fail === 0 ? 0 : 1;

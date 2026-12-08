@@ -537,12 +537,21 @@
         </div>
 
         <div class="field">
-          <label>实时语音接口地址</label>
+          <label for="rtPreset">实时语音通道</label>
+          <div class="row">
+            <select id="rtPreset">
+              <option value="usage">开放平台 · 按量计费</option>
+              <option value="plan">Step Plan · 订阅套餐</option>
+              <option value="custom">自定义</option>
+            </select>
+            <button id="btnSaveRtPreset">应用通道</button>
+          </div>
+          <label for="rtUrl">实时语音接口地址</label>
           <div class="row">
             <input id="rtUrl" placeholder="wss://api.stepfun.com/v1/realtime" />
             <button id="btnSaveRtUrl">应用</button>
           </div>
-          <div class="hint">接口与模型必须匹配：若用 <code>step_plan</code> 通道，模型要选该通道内的型号，否则会返回 404。</div>
+          <div class="hint">应用通道会同时设置地址和模型。Step Plan 使用订阅额度，重新启动会话后生效。</div>
         </div>
 
         <div class="field">
@@ -1502,6 +1511,9 @@ async function loadConfig() {
 
     $('model').value = c.realtimeModel || '';
     $('rtUrl').value = c.realtimeBaseUrl || '';
+    $('rtPreset').value = Object.entries(c.realtimePresets || {}).find(([, preset]) =>
+      preset.realtimeBaseUrl === c.realtimeBaseUrl && preset.realtimeModel === c.realtimeModel
+    )?.[0] || 'custom';
     $('visionModel').value = c.visionModel || '';
     $('visionBaseUrl').value = c.visionBaseUrl || '';
     $('visionKeyHint').textContent = c.visionApiKeyPresent
@@ -1680,6 +1692,17 @@ $('btnSaveModel').onclick = async () => {
   await api.setConfig({ realtimeModel: $('model').value.trim() });
   toast('模型已更新，重开会话后生效');
   loadConfig();
+};
+
+$('btnSaveRtPreset').onclick = async () => {
+  const config = await api.getConfig();
+  const selected = $('rtPreset').value;
+  const preset = config.realtimePresets?.[selected];
+  if (!preset) { $('rtUrl').focus(); return; }
+  const result = await api.setConfig(preset);
+  if (!result.ok) { toast(result.reason || '通道保存失败'); return; }
+  await loadConfig();
+  toast('已更新实时语音通道，重新启动会话后生效');
 };
 
 $('btnSaveRtUrl').onclick = async () => {

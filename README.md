@@ -79,7 +79,8 @@
 1. 前往本仓库 [Releases 页面](../../releases) 获取最新版 `Jarvis-Setup-x64.exe`；
 2. 运行安装程序（支持自定义目录，自动生成桌面图标）；
 3. 启动应用，在呼出的面板中填入您的 API 密钥并选择默认音色（**安装包纯净安全，不内置任何硬编码 Key**）；
-4. 单击「启动语音会话」或按住热键开始自然语音对讲。
+4. 如果使用阶跃星辰订阅 Key，在设置中选择「实时语音通道 → Step Plan · 订阅套餐」并应用。该预设使用 `wss://api.stepfun.com/step_plan/v1/realtime` 与 `stepaudio-2.5-realtime`。[Step Plan 语音接入文档](https://platform.stepfun.com/docs/zh/step-plan/integrations/audio-api)
+5. 单击「启动语音会话」或按住热键开始自然语音对讲。
 
 ### 方式二：从源码进行编译与二次开发
 ```bash
